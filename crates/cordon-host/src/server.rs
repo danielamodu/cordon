@@ -1,0 +1,743 @@
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use cordon_proto::virtax::cluster::hosted_client::HostedClient;
+use cordon_proto::virtax::cluster::{Placed, WhoIsRequest};
+use cordon_proto::{AttestRequest, AttestResponse, WhoAmIResponse};
+use http::{HeaderName, HeaderValue, Method, StatusCode};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::RwLock as AsyncRwLock;
+use tokio_util::sync::CancellationToken;
+use tonic::transport::Channel;
+
+use crate::audit::{AuditEvent, AuditLogger};
+use crate::config::HostConfig;
+use crate::store::{workload_of, AuthDecision, Store, StoreError};
+
+#[derive(Clone)]
+pub struct HostApp {
+    pub store: Store,
+    pub config: Arc<HostConfig>,
+    pub worker: HostedClient<Channel>,
+    pub http_client: reqwest::Client,
+    pub audit: AuditLogger,
+    workload_locks: Arc<RwLock<HashMap<String, Arc<AsyncRwLock<()>>>>>,
+    epoch_tokens: Arc<RwLock<HashMap<(String, u64), CancellationToken>>>,
+    /// Strictly `false` in production; enabled only in local unit/integration tests on loopback.
+    pub allow_test_peer_header: bool,
+}
+
+impl HostApp {
+    pub fn new(
+        store: Store,
+        config: HostConfig,
+        worker: HostedClient<Channel>,
+        audit: AuditLogger,
+        allow_test_peer_header: bool,
+    ) -> Result<Self> {
+        let mut client_builder = reqwest::Client::builder()
+            .timeout(Duration::from_millis(config.upstream_timeout_ms))
+            .pool_idle_timeout(Duration::from_secs(30));
+        if let Some(ca_path) = &config.ca_cert_pem {
+            let pem = std::fs::read(ca_path)
+                .with_context(|| format!("reading custom CA PEM {ca_path}"))?;
+            let cert = reqwest::Certificate::from_pem(&pem)
+                .with_context(|| format!("parsing custom CA PEM {ca_path}"))?;
+            client_builder = client_builder.add_root_certificate(cert);
+        }
+        let http_client = client_builder
+            .build()
+            .context("building upstream reqwest rustls client")?;
+
+        Ok(Self {
+            store,
+            config: Arc::new(config),
+            worker,
+            http_client,
+            audit,
+            workload_locks: Arc::new(RwLock::new(HashMap::new())),
+            epoch_tokens: Arc::new(RwLock::new(HashMap::new())),
+            allow_test_peer_header,
+        })
+    }
+
+    fn workload_lock(&self, workload_id: &str) -> Arc<AsyncRwLock<()>> {
+        if let Some(l) = self.workload_locks.read().unwrap().get(workload_id) {
+            return Arc::clone(l);
+        }
+        let mut map = self.workload_locks.write().unwrap();
+        Arc::clone(
+            map.entry(workload_id.to_owned())
+                .or_insert_with(|| Arc::new(AsyncRwLock::new(()))),
+        )
+    }
+
+    fn epoch_token(&self, workload_id: &str, epoch: u64) -> CancellationToken {
+        let key = (workload_id.to_owned(), epoch);
+        if let Some(t) = self.epoch_tokens.read().unwrap().get(&key) {
+            return t.clone();
+        }
+        let mut map = self.epoch_tokens.write().unwrap();
+        map.entry(key).or_default().clone()
+    }
+
+    fn cancel_epoch(&self, workload_id: &str, epoch: u64) {
+        let key = (workload_id.to_owned(), epoch);
+        if let Some(tok) = self.epoch_tokens.write().unwrap().remove(&key) {
+            tok.cancel();
+        }
+    }
+
+    fn cancel_workload_all(&self, workload_id: &str) {
+        let mut map = self.epoch_tokens.write().unwrap();
+        let keys: Vec<_> = map
+            .keys()
+            .filter(|(w, _)| w == workload_id)
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some(tok) = map.remove(&k) {
+                tok.cancel();
+            }
+        }
+    }
+
+    async fn resolve_caller(&self, req: &Request<Incoming>, peer: SocketAddr) -> Result<Placed, StatusCode> {
+        let caller_ip = if self.allow_test_peer_header {
+            req.headers()
+                .get("x-cordon-test-peer")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| peer.ip().to_canonical().to_string())
+        } else {
+            peer.ip().to_canonical().to_string()
+        };
+
+        let mut worker = self.worker.clone();
+        match worker
+            .who_is(WhoIsRequest { address: caller_ip })
+            .await
+        {
+            Ok(resp) => Ok(resp.into_inner()),
+            Err(_) => Err(StatusCode::FORBIDDEN),
+        }
+    }
+
+    pub async fn handle_data_request(
+        &self,
+        req: Request<Incoming>,
+        peer: SocketAddr,
+    ) -> Response<Full<Bytes>> {
+        let started = Instant::now();
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let path = req.uri().path().to_owned();
+        let method = req.method().clone();
+
+        if path == "/healthz" {
+            return json_response(StatusCode::OK, &serde_json::json!({"ok": true}), false);
+        }
+
+        let placed = match self.resolve_caller(&req, peer).await {
+            Ok(p) => p,
+            Err(code) => {
+                return error_response(code, "unknown-caller", "worker WhoIs did not recognize caller IP", true);
+            }
+        };
+
+        if method == Method::GET && path == "/v1/whoami" {
+            let inc = match self.store.register_or_get(&placed, self.config.require_attest) {
+                Ok(i) => i,
+                Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store-error", &e.to_string(), false),
+            };
+            let body = WhoAmIResponse {
+                machine_id: inc.machine_id,
+                from_point: inc.from_point,
+                workload: inc.workload_id,
+                state: inc.state.as_str().to_owned(),
+            };
+            return json_response(StatusCode::OK, &body, false);
+        }
+
+        if method == Method::POST && path == "/v1/attest" {
+            let body_bytes = match read_limited_body(req.into_body(), 1024 * 1024).await {
+                Ok(b) => b,
+                Err(code) => return error_response(code, "bad-body", "invalid or oversized attest body", false),
+            };
+            let attest_req: AttestRequest = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => return error_response(StatusCode::BAD_REQUEST, "invalid-json", &e.to_string(), false),
+            };
+            let hygiene_json = serde_json::to_string(&attest_req).unwrap_or_else(|_| "{}".to_owned());
+            match self.store.attest(&placed, &hygiene_json, self.config.on_fork) {
+                Ok(inc) => {
+                    self.audit.record(AuditEvent {
+                        ts_ms: AuditEvent::now_ms(),
+                        req_id,
+                        machine_id: inc.machine_id.clone(),
+                        from_point: inc.from_point.clone(),
+                        workload_id: inc.workload_id.clone(),
+                        epoch: inc.epoch,
+                        route: "/v1/attest".to_owned(),
+                        decision: format!("ATTESTED_{}", inc.state.as_str()),
+                        status: 200,
+                        latency_us: started.elapsed().as_micros() as u64,
+                    });
+                    self.audit.flush().await;
+                    let resp = AttestResponse {
+                        machine_id: inc.machine_id,
+                        workload: inc.workload_id,
+                        epoch: inc.epoch,
+                        state: inc.state.as_str().to_owned(),
+                    };
+                    return json_response(StatusCode::OK, &resp, false);
+                }
+                Err(StoreError::TerminalState(id, st)) => {
+                    return error_response(
+                        StatusCode::FORBIDDEN,
+                        "terminal-state",
+                        &format!("incarnation {id} is {st} and cannot attest"),
+                        true,
+                    );
+                }
+                Err(e) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "attest-error", &e.to_string(), false);
+                }
+            }
+        }
+
+        if let Some(rest) = path.strip_prefix("/proxy/") {
+            return self.handle_proxy(req, placed, rest, req_id, started).await;
+        }
+
+        error_response(StatusCode::NOT_FOUND, "not-found", "unknown endpoint", false)
+    }
+
+    async fn handle_proxy(
+        &self,
+        req: Request<Incoming>,
+        placed: Placed,
+        proxy_rest: &str,
+        req_id: String,
+        started: Instant,
+    ) -> Response<Full<Bytes>> {
+        let (route_name, upstream_suffix) = match proxy_rest.split_once('/') {
+            Some((r, tail)) => (r, format!("/{tail}")),
+            None => (proxy_rest, String::new()),
+        };
+
+        let Some(route) = self.config.routes.get(route_name) else {
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "unknown-route",
+                &format!("no configured route '{route_name}'"),
+                false,
+            );
+        };
+
+        let inc = match self.store.register_or_get(&placed, self.config.require_attest) {
+            Ok(i) => i,
+            Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store-error", &e.to_string(), false),
+        };
+
+        // Check label policy if configured.
+        if let Some(req_labels) = &route.require_label {
+            for (k, v) in req_labels {
+                if placed.labels.get(k) != Some(v) {
+                    self.audit.record(AuditEvent {
+                        ts_ms: AuditEvent::now_ms(),
+                        req_id,
+                        machine_id: inc.machine_id,
+                        from_point: inc.from_point,
+                        workload_id: inc.workload_id,
+                        epoch: inc.epoch,
+                        route: route_name.to_owned(),
+                        decision: "POLICY_LABEL_DENIED".to_owned(),
+                        status: 403,
+                        latency_us: started.elapsed().as_micros() as u64,
+                    });
+                    return error_response(StatusCode::FORBIDDEN, "label-denied", "label policy mismatch", true);
+                }
+            }
+        }
+
+        // Fast-path rejection BEFORE acquiring workload RwLock (prevents lock contention from fenced parents).
+        let pre_decision = self.store.authorize_request(&inc.machine_id, route.fenced);
+        if let Some(rej) = self.reject_if_denied(&pre_decision, &inc, route_name, &req_id, started) {
+            return rej;
+        }
+
+        let workload_id = workload_of(&placed);
+        let lock = self.workload_lock(&workload_id);
+        let _read_guard = if route.fenced {
+            Some(lock.read().await)
+        } else {
+            None
+        };
+
+        // Re-check authorization UNDER the per-workload RwLock read guard (linearizability barrier!).
+        let decision = self.store.authorize_request(&inc.machine_id, route.fenced);
+        let epoch = match &decision {
+            AuthDecision::Allowed { epoch, .. } => *epoch,
+            _ => {
+                return self
+                    .reject_if_denied(&decision, &inc, route_name, &req_id, started)
+                    .unwrap();
+            }
+        };
+
+        let cancel_tok = self.epoch_token(&workload_id, epoch);
+
+        let query = req
+            .uri()
+            .query()
+            .map(|q| format!("?{q}"))
+            .unwrap_or_default();
+        let target_url = format!(
+            "{}{}{}",
+            route.upstream.trim_end_matches('/'),
+            upstream_suffix,
+            query
+        );
+        let method = req.method().clone();
+        let incoming_headers = req.headers().clone();
+
+        let body_bytes = match read_limited_body(req.into_body(), self.config.max_body_bytes).await {
+            Ok(b) => b,
+            Err(code) => {
+                return error_response(code, "body-limit", "request body read failed or exceeded limit", false);
+            }
+        };
+
+        let mut out_req = self.http_client.request(method, &target_url);
+
+        // Copy safe headers while STRIPPING Host, Authorization, Connection, and ANY guest-forged X-Cordon-*!
+        for (name, value) in &incoming_headers {
+            let lower = name.as_str().to_ascii_lowercase();
+            if lower == "host"
+                || lower == "authorization"
+                || lower == "proxy-authorization"
+                || lower == "connection"
+                || lower == "content-length"
+                || lower.starts_with("x-cordon-")
+            {
+                continue;
+            }
+            if let Some(secret_hdr) = &route.secret_header {
+                if lower == secret_hdr.to_ascii_lowercase() {
+                    continue;
+                }
+            }
+            out_req = out_req.header(name, value);
+        }
+
+        // Inject host-side secret header (never disclosed to guest).
+        if let (Some(hdr), Some(env_name)) = (&route.secret_header, &route.secret_env) {
+            match std::env::var(env_name) {
+                Ok(secret) => {
+                    let prefix = route.secret_prefix.as_deref().unwrap_or("");
+                    out_req = out_req.header(hdr, format!("{prefix}{secret}"));
+                }
+                Err(_) => {
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "missing-host-secret",
+                        &format!("host secret env {env_name} not configured"),
+                        false,
+                    );
+                }
+            }
+        }
+
+        // Stamp authoritative Cordon identity headers.
+        out_req = out_req
+            .header("x-cordon-machine", &inc.machine_id)
+            .header("x-cordon-workload", &workload_id)
+            .header("x-cordon-epoch", epoch.to_string())
+            .header("x-cordon-req-id", &req_id)
+            .body(body_bytes);
+
+        let upstream_resp = tokio::select! {
+            _ = cancel_tok.cancelled() => {
+                self.audit.record(AuditEvent {
+                    ts_ms: AuditEvent::now_ms(),
+                    req_id,
+                    machine_id: inc.machine_id,
+                    from_point: inc.from_point,
+                    workload_id,
+                    epoch,
+                    route: route_name.to_owned(),
+                    decision: "CANCELLED_ON_EPOCH_TRANSITION".to_owned(),
+                    status: 409,
+                    latency_us: started.elapsed().as_micros() as u64,
+                });
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "epoch-cancelled",
+                    "in-flight request cancelled due to promotion or revocation",
+                    true,
+                );
+            }
+            res = out_req.send() => res,
+        };
+
+        match upstream_resp {
+            Ok(resp) => {
+                let status = resp.status();
+                let resp_headers = resp.headers().clone();
+                let bytes = match resp.bytes().await {
+                    Ok(b) if b.len() <= self.config.max_body_bytes => b,
+                    Ok(_) => {
+                        return error_response(StatusCode::BAD_GATEWAY, "upstream-too-large", "upstream response exceeded limit", false);
+                    }
+                    Err(e) => {
+                        return error_response(StatusCode::BAD_GATEWAY, "upstream-read-error", &e.to_string(), false);
+                    }
+                };
+                self.audit.record(AuditEvent {
+                    ts_ms: AuditEvent::now_ms(),
+                    req_id: req_id.clone(),
+                    machine_id: inc.machine_id,
+                    from_point: inc.from_point,
+                    workload_id,
+                    epoch,
+                    route: route_name.to_owned(),
+                    decision: "ALLOWED".to_owned(),
+                    status: status.as_u16(),
+                    latency_us: started.elapsed().as_micros() as u64,
+                });
+
+                let mut builder = Response::builder().status(status);
+                for (name, val) in &resp_headers {
+                    let lower = name.as_str().to_ascii_lowercase();
+                    if lower == "transfer-encoding" || lower == "connection" || lower == "content-length" {
+                        continue;
+                    }
+                    builder = builder.header(name, val);
+                }
+                builder = builder
+                    .header("x-cordon-epoch", epoch.to_string())
+                    .header("x-cordon-req-id", req_id);
+                builder.body(Full::new(bytes)).unwrap()
+            }
+            Err(e) => {
+                self.audit.record(AuditEvent {
+                    ts_ms: AuditEvent::now_ms(),
+                    req_id,
+                    machine_id: inc.machine_id,
+                    from_point: inc.from_point,
+                    workload_id,
+                    epoch,
+                    route: route_name.to_owned(),
+                    decision: "UPSTREAM_ERROR".to_owned(),
+                    status: 502,
+                    latency_us: started.elapsed().as_micros() as u64,
+                });
+                error_response(StatusCode::BAD_GATEWAY, "upstream-error", &e.to_string(), false)
+            }
+        }
+    }
+
+    fn reject_if_denied(
+        &self,
+        decision: &AuthDecision,
+        inc: &crate::store::Incarnation,
+        route_name: &str,
+        req_id: &str,
+        started: Instant,
+    ) -> Option<Response<Full<Bytes>>> {
+        let (status, code, msg, audit_dec) = match decision {
+            AuthDecision::Allowed { .. } => return None,
+            AuthDecision::Quarantined => (
+                StatusCode::LOCKED,
+                "quarantined",
+                "incarnation is QUARANTINED until post-fork hygiene attestation completes".to_owned(),
+                "DENIED_QUARANTINED",
+            ),
+            AuthDecision::Revoked => (
+                StatusCode::FORBIDDEN,
+                "revoked",
+                "incarnation or ancestor Point has been permanently REVOKED".to_owned(),
+                "DENIED_REVOKED",
+            ),
+            AuthDecision::StandbyNotPromoted { active_epoch, .. } => (
+                StatusCode::CONFLICT,
+                "standby-not-promoted",
+                format!("incarnation is STANDBY (active epoch is {active_epoch}); promote before fenced writes"),
+                "DENIED_STANDBY",
+            ),
+            AuthDecision::StaleEpoch {
+                held_epoch,
+                active_epoch,
+                ..
+            } => (
+                StatusCode::CONFLICT,
+                "stale-epoch",
+                format!("incarnation holds stale epoch {held_epoch}; active epoch is {active_epoch}"),
+                "DENIED_STALE_EPOCH",
+            ),
+        };
+
+        self.audit.record(AuditEvent {
+            ts_ms: AuditEvent::now_ms(),
+            req_id: req_id.to_owned(),
+            machine_id: inc.machine_id.clone(),
+            from_point: inc.from_point.clone(),
+            workload_id: inc.workload_id.clone(),
+            epoch: inc.epoch,
+            route: route_name.to_owned(),
+            decision: audit_dec.to_owned(),
+            status: status.as_u16(),
+            latency_us: started.elapsed().as_micros() as u64,
+        });
+
+        Some(error_response(status, code, &msg, true))
+    }
+
+    pub async fn handle_admin_request(&self, req: Request<Incoming>) -> Response<Full<Bytes>> {
+        let method = req.method().clone();
+        let path = req.uri().path().to_owned();
+        let query = req.uri().query().unwrap_or("").to_owned();
+
+        if method == Method::GET && path == "/admin/status" {
+            let snap = self.store.snapshot();
+            return json_response(StatusCode::OK, snap.as_ref(), false);
+        }
+
+        if method == Method::GET && path == "/admin/audit" {
+            let limit = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("limit="))
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(100);
+            let events = self.audit.recent(limit);
+            return json_response(StatusCode::OK, &events, false);
+        }
+
+        if method == Method::POST && path == "/admin/promote" {
+            #[derive(Deserialize)]
+            struct PromoteReq {
+                machine_id: String,
+            }
+            let body = match read_limited_body(req.into_body(), 64 * 1024).await {
+                Ok(b) => b,
+                Err(c) => return error_response(c, "bad-body", "invalid body", false),
+            };
+            let parsed: PromoteReq = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return error_response(StatusCode::BAD_REQUEST, "invalid-json", &e.to_string(), false),
+            };
+
+            let snap = self.store.snapshot();
+            let Some(inc) = snap.incarnations.get(&parsed.machine_id).cloned() else {
+                return error_response(StatusCode::NOT_FOUND, "not-found", "machine_id not registered", false);
+            };
+            let old_epoch = snap
+                .workloads
+                .get(&inc.workload_id)
+                .map(|w| w.active_epoch)
+                .unwrap_or(0);
+
+            // Schedule bounded drain cancellation so a hung upstream cannot starve RwLock::write().
+            let app_clone = self.clone();
+            let wl_for_cancel = inc.workload_id.clone();
+            let drain_ms = self.config.promote_drain_ms;
+            let cancel_handle = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(drain_ms)).await;
+                app_clone.cancel_epoch(&wl_for_cancel, old_epoch);
+            });
+
+            let lock = self.workload_lock(&inc.workload_id);
+            let _write_guard = lock.write().await;
+            cancel_handle.abort();
+            self.cancel_epoch(&inc.workload_id, old_epoch);
+
+            match self.store.promote(&parsed.machine_id) {
+                Ok(res) => {
+                    self.audit.record(AuditEvent {
+                        ts_ms: AuditEvent::now_ms(),
+                        req_id: uuid::Uuid::new_v4().to_string(),
+                        machine_id: res.machine_id.clone(),
+                        from_point: inc.from_point,
+                        workload_id: res.workload_id.clone(),
+                        epoch: res.new_epoch,
+                        route: "/admin/promote".to_owned(),
+                        decision: "PROMOTED".to_owned(),
+                        status: 200,
+                        latency_us: 0,
+                    });
+                    self.audit.flush().await;
+                    return json_response(StatusCode::OK, &res, false);
+                }
+                Err(StoreError::StillQuarantined(m)) => {
+                    return error_response(StatusCode::CONFLICT, "still-quarantined", &format!("{m} is QUARANTINED"), false);
+                }
+                Err(StoreError::TerminalState(m, s)) => {
+                    return error_response(StatusCode::CONFLICT, "terminal-state", &format!("{m} is {s}"), false);
+                }
+                Err(StoreError::NotFound(m)) => {
+                    return error_response(StatusCode::NOT_FOUND, "not-found", &m, false);
+                }
+                Err(e) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "promote-error", &e.to_string(), false);
+                }
+            }
+        }
+
+        if method == Method::POST && path == "/admin/revoke" {
+            #[derive(Deserialize)]
+            struct RevokeReq {
+                machine_id: Option<String>,
+                point_id: Option<String>,
+            }
+            let body = match read_limited_body(req.into_body(), 64 * 1024).await {
+                Ok(b) => b,
+                Err(c) => return error_response(c, "bad-body", "invalid body", false),
+            };
+            let parsed: RevokeReq = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return error_response(StatusCode::BAD_REQUEST, "invalid-json", &e.to_string(), false),
+            };
+
+            if let Some(mid) = parsed.machine_id {
+                let snap = self.store.snapshot();
+                if let Some(inc) = snap.incarnations.get(&mid) {
+                    self.cancel_workload_all(&inc.workload_id);
+                    let lock = self.workload_lock(&inc.workload_id);
+                    let _wg = lock.write().await;
+                    match self.store.revoke_machine(&mid) {
+                        Ok(res) => {
+                            self.audit.flush().await;
+                            return json_response(StatusCode::OK, &res, false);
+                        }
+                        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "revoke-error", &e.to_string(), false),
+                    }
+                } else {
+                    return error_response(StatusCode::NOT_FOUND, "not-found", "machine_id not found", false);
+                }
+            } else if let Some(pid) = parsed.point_id {
+                // Cancel all active tokens across workloads that could be affected, then commit revocation.
+                let snap = self.store.snapshot();
+                let affected_wls: Vec<String> = snap
+                    .workloads
+                    .keys()
+                    .cloned()
+                    .collect();
+                for wl in &affected_wls {
+                    self.cancel_workload_all(wl);
+                }
+                match self.store.revoke_point(&pid) {
+                    Ok(res) => {
+                        self.audit.flush().await;
+                        return json_response(StatusCode::OK, &res, false);
+                    }
+                    Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "revoke-error", &e.to_string(), false),
+                }
+            } else {
+                return error_response(StatusCode::BAD_REQUEST, "missing-target", "provide machine_id or point_id", false);
+            }
+        }
+
+        if method == Method::POST && path == "/admin/lineage" {
+            #[derive(Deserialize)]
+            struct LineageReq {
+                point_id: String,
+                source_machine_id: String,
+            }
+            let body = match read_limited_body(req.into_body(), 64 * 1024).await {
+                Ok(b) => b,
+                Err(c) => return error_response(c, "bad-body", "invalid body", false),
+            };
+            let parsed: LineageReq = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => return error_response(StatusCode::BAD_REQUEST, "invalid-json", &e.to_string(), false),
+            };
+            match self
+                .store
+                .record_point_lineage(&parsed.point_id, &parsed.source_machine_id)
+            {
+                Ok(()) => return json_response(StatusCode::OK, &serde_json::json!({"ok": true}), false),
+                Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "lineage-error", &e.to_string(), false),
+            }
+        }
+
+        error_response(StatusCode::NOT_FOUND, "not-found", "unknown admin endpoint", false)
+    }
+
+    pub async fn serve_data(self, listener: TcpListener) -> Result<()> {
+        loop {
+            let (stream, peer) = listener.accept().await?;
+            let app = self.clone();
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |req| {
+                    let app = app.clone();
+                    async move { Ok::<_, Infallible>(app.handle_data_request(req, peer).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(true)
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    }
+
+    pub async fn serve_admin(self, listener: TcpListener) -> Result<()> {
+        loop {
+            let (stream, _peer) = listener.accept().await?;
+            let app = self.clone();
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |req| {
+                    let app = app.clone();
+                    async move { Ok::<_, Infallible>(app.handle_admin_request(req).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    }
+}
+
+async fn read_limited_body(body: Incoming, limit: usize) -> Result<Bytes, StatusCode> {
+    let limited = Limited::new(body, limit);
+    match limited.collect().await {
+        Ok(c) => Ok(c.to_bytes()),
+        Err(_) => Err(StatusCode::PAYLOAD_TOO_LARGE),
+    }
+}
+
+fn json_response<T: Serialize>(status: StatusCode, body: &T, close: bool) -> Response<Full<Bytes>> {
+    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let mut b = Response::builder()
+        .status(status)
+        .header("content-type", "application/json");
+    if close {
+        b = b.header(HeaderName::from_static("connection"), HeaderValue::from_static("close"));
+    }
+    b.body(Full::new(Bytes::from(bytes))).unwrap()
+}
+
+fn error_response(status: StatusCode, code: &str, message: &str, close: bool) -> Response<Full<Bytes>> {
+    let payload = serde_json::json!({
+        "error": code,
+        "message": message,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    let mut b = Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .header("x-cordon-error", code);
+    if close {
+        b = b.header(HeaderName::from_static("connection"), HeaderValue::from_static("close"));
+    }
+    b.body(Full::new(Bytes::from(bytes))).unwrap()
+}
