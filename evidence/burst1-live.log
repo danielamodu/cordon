@@ -1,0 +1,78 @@
+=== [0] Rebuilding cordon-workload:2 with CMD [/bin/sh] ===
+DEPRECATED: The legacy builder is deprecated and will be removed in a future release.
+            Install the buildx component to build images with BuildKit:
+            https://docs.docker.com/go/buildx/
+
+Sending build context to Docker daemon  4.982MB
+Step 1/8 : FROM alpine:3.20
+ ---> d9e853e87e55
+Step 2/8 : RUN apk add --no-cache nodejs python3 ca-certificates iproute2 curl
+ ---> Using cache
+ ---> f80a84de7be7
+Step 3/8 : COPY ecdsa-signer /usr/local/bin/ecdsa-signer
+ ---> Using cache
+ ---> 6f049967912f
+Step 4/8 : COPY upstream-ledger /usr/local/bin/upstream-ledger
+ ---> Using cache
+ ---> ac5461a9a29b
+Step 5/8 : COPY prng-probes/probe.js /opt/cordon/probe.js
+ ---> Using cache
+ ---> 3d44a12c2a86
+Step 6/8 : COPY prng-probes/probe.py /opt/cordon/probe.py
+ ---> Using cache
+ ---> 3b5279d6a829
+Step 7/8 : COPY prng-probes/probe.go /opt/cordon/probe.go
+ ---> Using cache
+ ---> 5edd14601b76
+Step 8/8 : CMD ["/bin/sh"]
+ ---> Running in 4235d2e2db5e
+ ---> Removed intermediate container 4235d2e2db5e
+ ---> c410bd35af4a
+Successfully built c410bd35af4a
+Successfully tagged 172.31.23.68:5000/cordon-workload:2
+The push refers to repository [172.31.23.68:5000/cordon-workload]
+57e216b79058: Layer already exists
+566ffef388f4: Layer already exists
+869126a1d541: Layer already exists
+25f1d6b1951a: Layer already exists
+c26a314888b6: Layer already exists
+49aa1c59553a: Layer already exists
+cced01ba278f: Layer already exists
+2: digest: sha256:c410bd35af4a8b60f1c36a25328e482830e3503e54c4eb3871279d08a9d25456 size: 1857
+Stopping machine mch_215dc60066eb65d1a320
+Removed the machine mch_215dc60066eb65d1a320.
+Removed its disks dsk_bb44f6934b379f703dad.
+Stopping machine mch_58a418ed7d5dd588cba4
+Removed the machine mch_58a418ed7d5dd588cba4.
+Removed its disks dsk_402f49ccec3e2e7ebbd4.
+│ Waiting for the disk dsk_09948dc06fd3f7662691…
+The disk dsk_09948dc06fd3f7662691 is ready.
+WDISK=dsk_09948dc06fd3f7662691
+
+=== [1] Starting isolated upstream-ledger VM & verifying vx port ===
+│ Waiting for the disk dsk_84cbd4353ded217dcd11…
+│ Creating machine mch_d0a74258c998e857885e
+The port prt_86e9e5c6b06486461004 sends to mch_d0a74258c998e857885e:eth0:8080.
+upstream-ledger: id=mch_d0a74258c998e857885e overlay=10.64.0.2:8080 public=172.31.23.68:32279
+curl: (7) Failed to connect to 172.31.23.68 port 32279 after 0 ms: Could not connect to server
+TEST_NET=net_9d34412dc9491d4775dc
+
+=== [2] LIVE EXPLOIT (AC1 BASELINE): NAIVE VIRTAX FORK -> PRIVATE KEY THEFT ===
+│ Waiting for the disk dsk_392defda5ca1ebf79d8a…
+│ Creating machine mch_4558f1c83126ac6b2566
+│ Waiting for the point pnt_667282f69434603943d6…
+The point pnt_667282f69434603943d6 is ready.
+│ Waiting for the disk dsk_c3ac2172b8a549900359…
+│ Creating machine mch_62b42435f4ef0a2de011
+│ Waiting for the disk dsk_5d1d5b462ba27d7637ce…
+│ Creating machine mch_9b37b8bb07cc21f06112
+Naive forks: mch_62b42435f4ef0a2de011 (10.64.0.4) and mch_9b37b8bb07cc21f06112 (10.64.0.5)
+{
+  "nonce_reused": true,
+  "recovered_private_key_hex": "d38bd78d03c24e1b37fe49532eaf4a3b63c5100f66675b3c79aca05edacc27cb",
+  "pubkey_verified": true
+}
+
+=== [3] CORDON DEFENSE (AC1/AC3/AC6): ZERO-RACE HOOKS + WHOIS + EGRESS BOUNDARY ===
+│ Waiting for the disk dsk_995705cba2833146dec4…
+{"failure":"missing","reason":"the configuration has no such guest service","service":"cordon-agent={\"host_url\":\"http://169.254.169.250\",\"reseed_signal\":1,\"freeze_on_capture\":true}"}

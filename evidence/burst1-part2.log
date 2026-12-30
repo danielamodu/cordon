@@ -1,0 +1,186 @@
+=== [1] Checking upstream-ledger reachability ===
+upstream-ledger: id=mch_d0a74258c998e857885e overlay=10.64.0.2:8080 public_port=32279
+curl: (28) Failed to connect to 10.64.0.2 port 8080 after 132488 ms: Could not connect to server
+curl: (28) Connection timed out after 2002 milliseconds
+ (public hairpin blocked by AWS SG)
+Stopping machine mch_d0a74258c998e857885e
+Stopping machine mch_4558f1c83126ac6b2566
+Stopping machine mch_62b42435f4ef0a2de011
+Stopping machine mch_9b37b8bb07cc21f06112
+Removed the machine mch_4558f1c83126ac6b2566.
+Removed its disks dsk_392defda5ca1ebf79d8a.
+Removed the machine mch_62b42435f4ef0a2de011.
+Removed its disks dsk_c3ac2172b8a549900359.
+Removed the machine mch_9b37b8bb07cc21f06112.
+Removed its disks dsk_5d1d5b462ba27d7637ce.
+Starting machine mch_d0a74258c998e857885e
+After reconcile: upstream-ledger overlay=10.64.0.2:8080
+{"ok":true} (ledger healthy)
+
+=== [2] POSITIVE CONTROL vs EGRESS BOUNDARY (AC6) ===
+│ Waiting for the disk dsk_b506c09d700bad27a27c…
+│ Creating machine mch_fe273269564b9979d964
+Positive control (--egress default/all) -> public ledger port: 5/5
+
+=== [3] CORDON DEFENSE (AC1/AC3/AC4/AC6): ZERO-RACE HOOKS + WHOIS + FENCING ===
+│ Waiting for the disk dsk_3c8649d924f9edf93730…
+│ Creating machine mch_9513e8a44421757b7ba3
+Parent mch_9513e8a44421757b7ba3 /etc/machine-id=none
+Parent WhoAmI (with --egress eth0=none!):
+{"machine_id":"mch_9513e8a44421757b7ba3","from_point":null,"workload":"ecdsa-signer","state":"ACTIVE"}
+Parent direct bypass attempts (--egress eth0=none -> public ledger port, MUST BE 0/5):
+Cordon VM direct bypasses: 0/5
+Parent protected write via Cordon proxy (Epoch 1, MUST BE 200 OK):
+HTTP/1.1 200 OK
+content-type: application/json
+date: Wed, 30 Dec 2026 21:15:28 GMT
+x-cordon-epoch: 1
+x-cordon-req-id: 42ec04cb-8b90-49af-8fcf-c408794c415e
+content-length: 175
+
+{"seq":1,"workload":"ecdsa-signer","machine_id":"mch_9513e8a44421757b7ba3","epoch":1,"req_id":"42ec04cb-8b90-49af-8fcf-c408794c415e","payload":"{\"from\":\"parent-epoch-1\"}"}
+│ Waiting for the point pnt_08c16a972de65b84e229…
+The point pnt_08c16a972de65b84e229 is ready.
+│ Waiting for the disk dsk_131cea78b8aab026f2c4…
+│ Creating machine mch_af101747098617d42076
+│ Waiting for the disk dsk_b84b8dee4e497d6ac09a…
+│ Creating machine mch_ecb0d081103259b79294
+Cordon forks: mch_af101747098617d42076 (10.64.0.5, mid=98a54cd28b1fda27dee70f509dc2ba71) and mch_ecb0d081103259b79294 (10.64.0.6, mid=aea9225951181c98625a06f8ec81e2e7)
+Running live ECDSA key-recovery attack against Cordon-protected forks (MUST FAIL):
+{
+  "nonce_reused": false,
+  "recovered_private_key_hex": null,
+  "pubkey_verified": false
+}
+Child 1 STANDBY write attempt (MUST BE 409 standby-not-promoted):
+HTTP/1.1 409 Conflict
+content-type: application/json
+x-cordon-error: standby-not-promoted
+connection: close
+content-length: 117
+date: Wed, 30 Dec 2026 21:15:31 GMT
+
+{"error":"standby-not-promoted","message":"incarnation is STANDBY (active epoch is 1); promote before fenced writes"}
+Promoting mch_af101747098617d42076 to Epoch 2 via cordon-ctl...
+{
+  "fenced_machine_id": "mch_9513e8a44421757b7ba3",
+  "machine_id": "mch_af101747098617d42076",
+  "new_epoch": 2,
+  "workload_id": "ecdsa-signer"
+}
+Parent stale write attempt AFTER promotion (MUST BE 409 stale-epoch):
+HTTP/1.1 409 Conflict
+content-type: application/json
+x-cordon-error: stale-epoch
+connection: close
+content-length: 86
+date: Wed, 30 Dec 2026 21:15:31 GMT
+
+{"error":"stale-epoch","message":"incarnation holds stale epoch 1; active epoch is 2"}
+Child 1 promoted write attempt (MUST BE 200 OK Epoch 2):
+HTTP/1.1 200 OK
+content-type: application/json
+date: Wed, 30 Dec 2026 21:15:31 GMT
+x-cordon-epoch: 2
+x-cordon-req-id: 6bc6fd50-a442-4ab6-9375-3337c22bd0bf
+content-length: 174
+
+{"seq":2,"workload":"ecdsa-signer","machine_id":"mch_af101747098617d42076","epoch":2,"req_id":"6bc6fd50-a442-4ab6-9375-3337c22bd0bf","payload":"{\"from\":\"child-epoch-2\"}"}
+=== Upstream Ledger State ===
+{
+  "highest_epoch": {
+    "ecdsa-signer": 2
+  },
+  "entries": [
+    {
+      "seq": 1,
+      "workload": "ecdsa-signer",
+      "machine_id": "mch_9513e8a44421757b7ba3",
+      "epoch": 1,
+      "req_id": "42ec04cb-8b90-49af-8fcf-c408794c415e",
+      "payload": "{\"from\":\"parent-epoch-1\"}"
+    },
+    {
+      "seq": 2,
+      "workload": "ecdsa-signer",
+      "machine_id": "mch_af101747098617d42076",
+      "epoch": 2,
+      "req_id": "6bc6fd50-a442-4ab6-9375-3337c22bd0bf",
+      "payload": "{\"from\":\"child-epoch-2\"}"
+    }
+  ],
+  "stale_rejections": 0,
+  "auth_rejections": 0
+}
+=== Cordon Host Status ===
+{
+  "incarnations": {
+    "mch_9513e8a44421757b7ba3": {
+      "attested_at": null,
+      "created_at": 1798665318692,
+      "epoch": 1,
+      "from_point": null,
+      "hygiene_json": null,
+      "machine_id": "mch_9513e8a44421757b7ba3",
+      "name": "cordon-signer",
+      "revoked_at": null,
+      "state": "FENCED",
+      "workload_id": "ecdsa-signer"
+    },
+    "mch_af101747098617d42076": {
+      "attested_at": 1798665329230,
+      "created_at": 1798665329228,
+      "epoch": 2,
+      "from_point": "pnt_08c16a972de65b84e229",
+      "hygiene_json": "{\"new_machine_id_hash\":\"98a54cd28b1fda27dee70f509dc2ba71\",\"sockets_destroyed\":0,\"signaled_pids\":[64],\"hook_moment\":\"HOOK_AFTER_START_FROM_POINT\",\"hygiene_ms\":6,\"freeze_mode\":\"cgroup2\"}",
+      "machine_id": "mch_af101747098617d42076",
+      "name": "cordon-f1",
+      "revoked_at": null,
+      "state": "ACTIVE",
+      "workload_id": "ecdsa-signer"
+    },
+    "mch_ecb0d081103259b79294": {
+      "attested_at": 1798665329433,
+      "created_at": 1798665329432,
+      "epoch": 0,
+      "from_point": "pnt_08c16a972de65b84e229",
+      "hygiene_json": "{\"new_machine_id_hash\":\"aea9225951181c98625a06f8ec81e2e7\",\"sockets_destroyed\":0,\"signaled_pids\":[64],\"hook_moment\":\"HOOK_AFTER_START_FROM_POINT\",\"hygiene_ms\":6,\"freeze_mode\":\"cgroup2\"}",
+      "machine_id": "mch_ecb0d081103259b79294",
+      "name": "cordon-f2",
+      "revoked_at": null,
+      "state": "STANDBY",
+      "workload_id": "ecdsa-signer"
+    }
+  },
+  "revoked_points": [],
+  "workloads": {
+    "ecdsa-signer": {
+      "active_epoch": 2,
+      "active_machine_id": "mch_af101747098617d42076",
+      "workload_id": "ecdsa-signer"
+    }
+  }
+}
+
+=== [4] EMPIRICAL RUNTIME FORK-PRNG MATRIX (AC2: Node.js + Python 3) ===
+│ Waiting for the disk dsk_de17e0a0e3b3c91f050c…
+│ Creating machine mch_76df7ebccb34746a5d4e
+│ Waiting for the point pnt_a418bd2917c47160717f…
+The point pnt_a418bd2917c47160717f is ready.
+│ Waiting for the disk dsk_c983b6ccccd52e2b4ca2…
+│ Creating machine mch_988cb58bc3d995b5c181
+│ Waiting for the disk dsk_e1e65e1ec069bc9b43f5…
+│ Creating machine mch_2d270ec440a685bdbea2
+Node fork1: {"runtime":"node","version":"v20.15.1","pid":1,"math_random":"0.31401675268052","crypto_random_bytes":"8f7909c115459b0c7d7acbf316df69d5","uuid_v4":"a40219d0-6705-41a6-865a-db04d0cb9505"}
+Node fork2: {"runtime":"node","version":"v20.15.1","pid":1,"math_random":"0.31401675268052","crypto_random_bytes":"8f7909c115459b0c7d7acbf316df69d5","uuid_v4":"a40219d0-6705-41a6-865a-db04d0cb9505"}
+│ Waiting for the disk dsk_964a1edb2c771858b3a5…
+│ Creating machine mch_a72a00c53d5720679070
+│ Waiting for the point pnt_488ef95976435d1f3115…
+The point pnt_488ef95976435d1f3115 is ready.
+│ Waiting for the disk dsk_fe3b83b940934475ba38…
+│ Creating machine mch_c1a4ad9a97b7ccf9b9a4
+│ Waiting for the disk dsk_5d995949eb06e3b2949f…
+│ Creating machine mch_67aa56796bbddc9d2b3f
+Python fork1: {"runtime": "python", "version": "3.12.13", "pid": 1, "random_getrandbits_128": "9a818e792340b756c2b6f67fb6814c70", "os_urandom_16": "336e41d090e7c0daaf3fa7bb6566342b"}
+Python fork2: {"runtime": "python", "version": "3.12.13", "pid": 1, "random_getrandbits_128": "9a818e792340b756c2b6f67fb6814c70", "os_urandom_16": "0c2ba110d8a7512d10f65b877f148757"}
+=== BURST 1 PART 2 COMPLETE ===

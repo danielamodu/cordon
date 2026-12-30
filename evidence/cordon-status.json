@@ -1,0 +1,48 @@
+{
+  "incarnations": {
+    "mch_9513e8a44421757b7ba3": {
+      "attested_at": null,
+      "created_at": 1798665318692,
+      "epoch": 1,
+      "from_point": null,
+      "hygiene_json": null,
+      "machine_id": "mch_9513e8a44421757b7ba3",
+      "name": "cordon-signer",
+      "revoked_at": null,
+      "state": "FENCED",
+      "workload_id": "ecdsa-signer"
+    },
+    "mch_af101747098617d42076": {
+      "attested_at": 1798665329230,
+      "created_at": 1798665329228,
+      "epoch": 2,
+      "from_point": "pnt_08c16a972de65b84e229",
+      "hygiene_json": "{\"new_machine_id_hash\":\"98a54cd28b1fda27dee70f509dc2ba71\",\"sockets_destroyed\":0,\"signaled_pids\":[64],\"hook_moment\":\"HOOK_AFTER_START_FROM_POINT\",\"hygiene_ms\":6,\"freeze_mode\":\"cgroup2\"}",
+      "machine_id": "mch_af101747098617d42076",
+      "name": "cordon-f1",
+      "revoked_at": null,
+      "state": "ACTIVE",
+      "workload_id": "ecdsa-signer"
+    },
+    "mch_ecb0d081103259b79294": {
+      "attested_at": 1798665329433,
+      "created_at": 1798665329432,
+      "epoch": 0,
+      "from_point": "pnt_08c16a972de65b84e229",
+      "hygiene_json": "{\"new_machine_id_hash\":\"aea9225951181c98625a06f8ec81e2e7\",\"sockets_destroyed\":0,\"signaled_pids\":[64],\"hook_moment\":\"HOOK_AFTER_START_FROM_POINT\",\"hygiene_ms\":6,\"freeze_mode\":\"cgroup2\"}",
+      "machine_id": "mch_ecb0d081103259b79294",
+      "name": "cordon-f2",
+      "revoked_at": null,
+      "state": "STANDBY",
+      "workload_id": "ecdsa-signer"
+    }
+  },
+  "revoked_points": [],
+  "workloads": {
+    "ecdsa-signer": {
+      "active_epoch": 2,
+      "active_machine_id": "mch_af101747098617d42076",
+      "workload_id": "ecdsa-signer"
+    }
+  }
+}
