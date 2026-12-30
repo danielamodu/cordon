@@ -1,0 +1,75 @@
+=== [1/4] Updating repo & pushing cordon-host:2 + cordon-agent:2 (Hosted/Call verified attest) ===
+From https://github.com/danielamodu/cordon
+ * branch            main       -> FETCH_HEAD
+Already up to date.
+warning: unused import: `anyhow`
+ --> crates/cordon-host/src/transport.rs:1:14
+  |
+1 | use anyhow::{anyhow, Result};
+  |              ^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `cordon-host` (lib) generated 1 warning (run `cargo fix --lib -p cordon-host` to apply 1 suggestion)
+warning: unused dependency `cordon-proto`
+  --> crates/cordon-ctl/Cargo.toml:10:1
+   |
+10 | cordon-proto = { path = "../cordon-proto" }
+   | ^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `cordon-proto`
+warning: `cordon-ctl` (manifest) generated 1 warning
+warning: unused dependency `clap`
+  --> crates/cordon-host/Cargo.toml:10:1
+   |
+10 | clap.workspace = true
+   | ^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `clap`
+warning: `cordon-host` (manifest) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 0.09s
+2026/12/30 23:29:16 base unspecified, using empty image
+2026/12/30 23:29:16 pushed blob: sha256:8dd6bd2689afe5b8f7aed598cf488d9eacebd8af2155864b5ea8f9f3c149e5b5
+2026/12/30 23:29:16 pushed blob: sha256:4edc17c8c504cffab4ae600c8491c5251acf4ae8326d41a551410b49fc7a5330
+2026/12/30 23:29:16 172.31.23.68:5000/cordon-host:2: digest: sha256:11c4bf35ebc330460deab7f53afb5ba6f83ad4e34c87d23d84ee3d2ac45b0cd9 size: 427
+172.31.23.68:5000/cordon-host@sha256:11c4bf35ebc330460deab7f53afb5ba6f83ad4e34c87d23d84ee3d2ac45b0cd9
+2026/12/30 23:29:16 existing blob: sha256:4edc17c8c504cffab4ae600c8491c5251acf4ae8326d41a551410b49fc7a5330
+2026/12/30 23:29:16 pushed blob: sha256:bebb8db0cdd1c2c19b3cb5b7208cdd318d2f5476f82a5b9387a42f9d121f5220
+2026/12/30 23:29:16 172.31.23.68:5000/cordon-host:2: digest: sha256:57ff1b5f9462b3053dec4eaa0b865aeb3611f98d1fd72465ab3e7d0462c1bdb1 size: 427
+172.31.23.68:5000/cordon-host@sha256:57ff1b5f9462b3053dec4eaa0b865aeb3611f98d1fd72465ab3e7d0462c1bdb1
+Pushed 172.31.23.68:5000/cordon-host:2
+2026/12/30 23:29:16 base unspecified, using empty image
+2026/12/30 23:29:16 pushed blob: sha256:f0f78226449f740d22602c23326d26e0b6ad3604743b3dd59af6a162c6bde451
+2026/12/30 23:29:16 pushed blob: sha256:b36b1e45fb96298fbc017c381234b696bdc1a53628460cd6cbbd2cf063a2f98a
+2026/12/30 23:29:16 172.31.23.68:5000/cordon-agent:2: digest: sha256:4fc72cc65cc888d6feeec907567735f7d08bce43c6fea1efc0fb07f7cf371a22 size: 427
+172.31.23.68:5000/cordon-agent@sha256:4fc72cc65cc888d6feeec907567735f7d08bce43c6fea1efc0fb07f7cf371a22
+2026/12/30 23:29:16 existing blob: sha256:b36b1e45fb96298fbc017c381234b696bdc1a53628460cd6cbbd2cf063a2f98a
+2026/12/30 23:29:16 pushed blob: sha256:336200a518f0f5ba623ad3092199171f5896c06011776da0a56ebdd653555c86
+2026/12/30 23:29:16 172.31.23.68:5000/cordon-agent:2: digest: sha256:d78813cd10c86702931539b647a2b01c559a648614a28ade8d359a17c85d7bd6 size: 427
+172.31.23.68:5000/cordon-agent@sha256:d78813cd10c86702931539b647a2b01c559a648614a28ade8d359a17c85d7bd6
+Pushed 172.31.23.68:5000/cordon-agent:2
+=== [2/4] Reconciling Virtax cluster to cordon-host:2 & cordon-agent:2 ===
+{"ok":true} (upstream-ledger healthy at 10.64.0.2:8080)
+=== [3/4] Live Hosted/Call Attestation + Spoof Rejection Test ===
+│ Waiting for the disk dsk_9bb5a3850862b47fb2a0…
+│ Creating machine mch_e9dda954de1ba1836d3f
+{"seq":1,"workload":"live-fence-1k-1798673374","machine_id":"mch_e9dda954de1ba1836d3f","epoch":1,"req_id":"d3b6ff93-0731-4108-9bca-6b4b47628808","payload":"{\"init\":\"parent\"}"}
+│ Waiting for the point pnt_dbb5bc0ee661a3f5e9e5…
+│ Waiting for the disk dsk_c0dbc8ddcafe77f64193…
+│ Creating machine mch_5e795f7b98d2276445a9
+Child mch_5e795f7b98d2276445a9 state after real Hosted/Call Inspect verification: STANDBY (expected STANDBY)
+Live spoof tests: bad_format_http=400 (expected 400), mismatched_hosted_call_http=403 (expected 403)
+=== [4/4] LIVE 1,000-REQUEST CONCURRENT FENCING ACROSS REAL VIRTAX VMs ===
+Triggering cordon-ctl promote mch_5e795f7b98d2276445a9 MID-RACE...
+{
+  "fenced_machine_id": "mch_e9dda954de1ba1836d3f",
+  "machine_id": "mch_5e795f7b98d2276445a9",
+  "new_epoch": 2,
+  "workload_id": "live-fence-1k-1798673374"
+}
+{"role": "parent", "n": 500, "counts": {"200": 0, "409": 500, "other": 0}}
+{"role": "child", "n": 500, "counts": {"200": 500, "409": 0, "other": 0}}
+LIVE_1000_FENCE_VERIFIED: workload=live-fence-1k-1798673374 total_accepted=501 epoch1_writes=1 epoch2_writes=500 ledger_stale_rejections=0 stale_writes_accepted=0
+=== T7.2 LIVE 1,000-REQ FENCING & HOSTED/CALL ATTESTATION PASSED ===
