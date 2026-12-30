@@ -1,0 +1,3 @@
+FROM scratch
+COPY cordon-host /cordon-host
+ENTRYPOINT ["/cordon-host"]

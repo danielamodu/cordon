@@ -1,0 +1,3 @@
+FROM scratch
+COPY cordon-agent /cordon-agent
+ENTRYPOINT ["/cordon-agent"]

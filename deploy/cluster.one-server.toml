@@ -1,0 +1,61 @@
+# Virtax single-server cluster configuration for Cordon (AWS a1.metal / bare-metal ARM64)
+# Replace __PUBLIC_IP__, __PRIVATE_IP__, and __SECRET_STORE_ID__ via scripts/setup-a1-metal.sh.
+#
+# Addressing rule for AWS NAT (D5 / D9):
+#   - ssh      = public IP (or 127.0.0.1 when running virtax-install locally on the server)
+#   - at/range = ENI private IP (never 127.0.0.1!)
+#   - cordon-host `at` = 169.254.169.250 (avoids shadowing AWS EC2 IMDSv2 at 169.254.169.254)
+
+[cluster]
+name = "cordon-single"
+
+[cluster.control]
+api = "__PRIVATE_IP__:7400"
+
+[cluster.worker]
+put_away = { file = "/var/lib/virtax/put-away", size = "16GiB" }
+
+[[nodes]]
+name = "node-1"
+ssh = "ubuntu@__PUBLIC_IP__"
+at = "__PRIVATE_IP__"
+roles = ["control", "worker", "ingress"]
+
+[nodes.pool]
+file = "/var/lib/virtax/pool.img"
+size = "28GiB"
+
+# --- Stage 2: Enable after base cluster is up, crane images are pushed, and secret store exists ---
+
+[[cluster.host_services]]
+name = "cordon-host"
+at = "169.254.169.250"
+image = "__PRIVATE_IP__:5000/cordon-host:1"
+command = ["/cordon-host"]
+config = {
+  on_fork = "standby",
+  require_attest = false,
+  upstream_timeout_ms = 2000,
+  promote_drain_ms = 100,
+  max_body_bytes = 10485760,
+  admin_bind = "127.0.0.1:9400",
+  routes = {
+    ledger = {
+      upstream = "http://__LEDGER_UPSTREAM__",
+      fenced = true,
+      secret_header = "Authorization",
+      secret_env = "LEDGER_SECRET",
+      secret_prefix = "Bearer "
+    }
+  }
+}
+variables = {
+  RUST_LOG = "info",
+  LEDGER_SECRET = { store = "__SECRET_STORE_ID__", name = "ledger-secret" }
+}
+
+[[cluster.guest_services]]
+name = "cordon-agent"
+image = "__PRIVATE_IP__:5000/cordon-agent:1"
+command = ["/cordon-agent"]
+hooks = ["before-capture", "after-start-from-point", "after-wake"]
