@@ -3,8 +3,9 @@
 # Run while screen-recording a clean terminal (1080p, ~2 min runtime).
 set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+VIRTAX_DIR="${VIRTAX_DIR:-$HOME/virtax-one}"
 export VIRTAX_API="${VIRTAX_API:-$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')}"
-export VIRTAX_API_KEY="${VIRTAX_API_KEY:-$(cat "$HOME/virtax-one/.virtax-state/api-key")}"
+export VIRTAX_API_KEY="${VIRTAX_API_KEY:-$(cat "${VIRTAX_DIR}/.virtax-state/api-key")}"
 PUBLIC_IP="${PUBLIC_IP:-$(curl -fsS --max-time 2 https://checkip.amazonaws.com 2>/dev/null || echo "$VIRTAX_API")}"
 
 BOLD='\033[1m'
@@ -21,9 +22,10 @@ banner() {
   echo -e "${CYAN}========================================================================${RESET}"
 }
 
-BENCH="$HOME/cordon/target/x86_64-unknown-linux-musl/release/cordon-bench"
-CTL="$HOME/cordon/target/x86_64-unknown-linux-musl/release/cordon-ctl"
-SENTINEL=$(cat "$HOME/virtax-one/sentinel-cordon.txt")
+TARGET="$(uname -m)-unknown-linux-musl"
+BENCH="$HOME/cordon/target/${TARGET}/release/cordon-bench"
+CTL="$HOME/cordon/target/${TARGET}/release/cordon-ctl"
+SENTINEL=$(cat "${VIRTAX_DIR}/sentinel-cordon.txt")
 NEEDLE_HEX=$(printf '%s' "$SENTINEL" | od -An -tx1 | tr -d ' \n')
 
 copy_disk() {

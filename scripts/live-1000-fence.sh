@@ -2,21 +2,22 @@
 # Live 1,000-request concurrent cross-VM fencing + Hosted/Call attestation verification on real Virtax 0.1.28!
 set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+VIRTAX_DIR="${VIRTAX_DIR:-$HOME/virtax-one}"
 export VIRTAX_API="${VIRTAX_API:-$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')}"
-export VIRTAX_API_KEY="${VIRTAX_API_KEY:-$(cat "$HOME/virtax-one/.virtax-state/api-key")}"
+export VIRTAX_API_KEY="${VIRTAX_API_KEY:-$(cat "${VIRTAX_DIR}/.virtax-state/api-key")}"
 REG="${VIRTAX_API}:5000"
 
 mkdir -p "$HOME/cordon/evidence"
 LOG="$HOME/cordon/evidence/live-1000-fence.log"
 exec > >(tee "$LOG") 2>&1
 
-CTL="$HOME/cordon/target/x86_64-unknown-linux-musl/release/cordon-ctl"
+ARCH=$(uname -m)
+TARGET="${ARCH}-unknown-linux-musl"
+CTL="$HOME/cordon/target/${TARGET}/release/cordon-ctl"
 
 echo "=== [1/4] Updating repo & pushing cordon-host:2 + cordon-agent:2 (Hosted/Call verified attest) ==="
 cd "$HOME/cordon"
 git pull --ff-only origin main
-ARCH=$(uname -m)
-TARGET="${ARCH}-unknown-linux-musl"
 cargo build --release --target "${TARGET}" -p cordon-host -p cordon-agent -p cordon-ctl
 BIN_DIR="target/${TARGET}/release"
 
@@ -44,7 +45,7 @@ for _ in $(seq 1 20); do
   [ "$RUNNING" = "0" ] && break
   sleep 0.5
 done
-cd "$HOME/virtax-one"
+cd "${VIRTAX_DIR}"
 sed -i -e "s|cordon-host:[0-9]\+|cordon-host:2|g" -e "s|cordon-agent:[0-9]\+|cordon-agent:2|g" cluster.toml
 ./virtax-install up cluster.toml >/dev/null
 
@@ -88,11 +89,14 @@ sleep 2
 # Confirm cordon-agent auto-attested via Hosted/Call Inspect!
 CHILD_STATE=$("$CTL" status | jq -r --arg id "$M_C" '.incarnations[$id].state')
 echo "Child $M_C state after real Hosted/Call Inspect verification: ${CHILD_STATE} (expected STANDBY)"
+[[ "$CHILD_STATE" == "STANDBY" ]] || { echo "FAIL: expected STANDBY, got ${CHILD_STATE}"; exit 1; }
 
 # Rogue guest process tries to spoof /v1/attest with bad format & mismatched 32-hex hash
 SPOOF_BAD_FMT=$(vx machine exec "$M_C" -- curl -sS -o /dev/null -w "%{http_code}" -X POST http://169.254.169.250/v1/attest -H 'content-type: application/json' -d '{"new_machine_id_hash":"deadbeef","sockets_destroyed":0,"signaled_pids":[],"hook_moment":"FAKE","hygiene_ms":0,"freeze_mode":"none"}')
 SPOOF_MISMATCH=$(vx machine exec "$M_C" -- curl -sS -o /dev/null -w "%{http_code}" -X POST http://169.254.169.250/v1/attest -H 'content-type: application/json' -d '{"new_machine_id_hash":"ffffffffffffffffffffffffffffffff","sockets_destroyed":0,"signaled_pids":[],"hook_moment":"FAKE","hygiene_ms":0,"freeze_mode":"none"}')
 echo "Live spoof tests: bad_format_http=${SPOOF_BAD_FMT} (expected 400), mismatched_hosted_call_http=${SPOOF_MISMATCH} (expected 403)"
+[[ "$SPOOF_BAD_FMT" == "400" ]] || { echo "FAIL: expected 400, got ${SPOOF_BAD_FMT}"; exit 1; }
+[[ "$SPOOF_MISMATCH" == "403" ]] || { echo "FAIL: expected 403, got ${SPOOF_MISMATCH}"; exit 1; }
 
 echo "=== [4/4] LIVE 1,000-REQUEST CONCURRENT FENCING ACROSS REAL VIRTAX VMs ==="
 SPAM_PY='
