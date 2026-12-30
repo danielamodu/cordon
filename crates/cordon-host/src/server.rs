@@ -105,6 +105,14 @@ impl HostApp {
         map.entry(key).or_default().cancel();
     }
 
+    fn prune_epoch_tokens(&self, workload_id: &str, active_epoch: u64) {
+        // Retain `active_epoch` and `active_epoch - 1` (cancelled) while pruning older epochs
+        // so `epoch_tokens` stays O(workloads) rather than growing monotonically forever.
+        let keep_floor = active_epoch.saturating_sub(1);
+        let mut map = self.epoch_tokens.write().unwrap();
+        map.retain(|(w, ep), _| w != workload_id || *ep >= keep_floor);
+    }
+
     fn cancel_workload_all(&self, workload_id: &str) {
         let map = self.epoch_tokens.read().unwrap();
         for ((w, _), tok) in map.iter() {
@@ -156,14 +164,15 @@ impl HostApp {
     }
 
     async fn resolve_caller(&self, req: &Request<Incoming>, peer: SocketAddr) -> Result<Placed, StatusCode> {
-        let caller_ip = if self.allow_test_peer_header {
+        let peer_ip = peer.ip().to_canonical();
+        let caller_ip = if self.allow_test_peer_header && peer_ip.is_loopback() {
             req.headers()
                 .get("x-cordon-test-peer")
                 .and_then(|v| v.to_str().ok())
                 .map(ToOwned::to_owned)
-                .unwrap_or_else(|| peer.ip().to_canonical().to_string())
+                .unwrap_or_else(|| peer_ip.to_string())
         } else {
-            peer.ip().to_canonical().to_string()
+            peer_ip.to_string()
         };
 
         let mut worker = self.worker.clone();
@@ -289,6 +298,9 @@ impl HostApp {
             };
             match self.store.attest(&placed, &hygiene_json, self.config.on_fork) {
                 Ok(inc) => {
+                    if inc.epoch > 0 {
+                        self.prune_epoch_tokens(&inc.workload_id, inc.epoch);
+                    }
                     self.audit.record(AuditEvent {
                         ts_ms: AuditEvent::now_ms(),
                         req_id,
@@ -512,6 +524,16 @@ impl HostApp {
             Ok(resp) => {
                 let status = resp.status();
                 let resp_headers = resp.headers().clone();
+                if let Some(cl) = resp.content_length() {
+                    if cl as usize > self.config.max_body_bytes {
+                        return error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "upstream-too-large",
+                            "upstream content-length exceeded limit",
+                            false,
+                        );
+                    }
+                }
                 // Guard body streaming under the same CancellationToken so a slow-trickling
                 // upstream body cannot hold the workload RwLock read guard past promote()/revoke()!
                 let bytes_res = tokio::select! {
@@ -555,6 +577,8 @@ impl HostApp {
                         || lower == "content-length"
                         || lower == "authorization"
                         || lower == "proxy-authorization"
+                        || lower == "set-cookie"
+                        || lower.starts_with("x-cordon-")
                     {
                         continue;
                     }
@@ -645,6 +669,25 @@ impl HostApp {
     }
 
     pub async fn handle_admin_request(&self, req: Request<Incoming>) -> Response<Full<Bytes>> {
+        if let Ok(expected_token) = std::env::var("CORDON_ADMIN_TOKEN") {
+            if !expected_token.is_empty() {
+                let authorized = req
+                    .headers()
+                    .get(http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("Bearer "))
+                    .map(|tok| tok == expected_token)
+                    .unwrap_or(false);
+                if !authorized {
+                    return error_response(
+                        StatusCode::UNAUTHORIZED,
+                        "admin-unauthorized",
+                        "missing or invalid CORDON_ADMIN_TOKEN bearer credential",
+                        true,
+                    );
+                }
+            }
+        }
         let method = req.method().clone();
         let path = req.uri().path().to_owned();
         let query = req.uri().query().unwrap_or("").to_owned();
@@ -704,6 +747,7 @@ impl HostApp {
 
             match self.store.promote(&parsed.machine_id) {
                 Ok(res) => {
+                    self.prune_epoch_tokens(&res.workload_id, res.new_epoch);
                     self.audit.record(AuditEvent {
                         ts_ms: AuditEvent::now_ms(),
                         req_id: uuid::Uuid::new_v4().to_string(),
