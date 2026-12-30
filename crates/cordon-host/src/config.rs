@@ -22,8 +22,19 @@ pub struct HostConfig {
     pub admin_bind: String,
     /// Optional path to a custom root CA PEM file for verified upstream rustls TLS.
     pub ca_cert_pem: Option<String>,
+    /// Verify `/v1/attest` by calling back into `cordon-agent` via `virtax.cluster.Hosted/Call`
+    /// (`/cordon.guest.Status/Inspect`). Enabled by default so arbitrary guest processes cannot spoof attest.
+    #[serde(default = "default_true")]
+    pub verify_guest_call: bool,
+    /// Guest service name to invoke via `Hosted/Call` during attestation verification.
+    #[serde(default = "default_guest_service")]
+    pub guest_service_name: String,
     /// Named proxy routes (`GET/POST http://<host_at>/proxy/<route>/<rest>`).
     pub routes: HashMap<String, RouteConfig>,
+}
+
+fn default_guest_service() -> String {
+    "cordon-agent".to_owned()
 }
 
 impl Default for HostConfig {
@@ -36,6 +47,8 @@ impl Default for HostConfig {
             max_body_bytes: 10 * 1024 * 1024,
             admin_bind: "127.0.0.1:9400".to_owned(),
             ca_cert_pem: None,
+            verify_guest_call: true,
+            guest_service_name: default_guest_service(),
             routes: HashMap::new(),
         }
     }

@@ -6,14 +6,20 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use cordon_proto::cordon::guest::{InspectRequest, InspectResponse};
+use cordon_proto::virtax::cluster::hosted_call_request;
 use cordon_proto::virtax::cluster::hosted_client::HostedClient;
-use cordon_proto::virtax::cluster::{Placed, WhoIsRequest};
+use cordon_proto::virtax::cluster::{
+    HostedCallRequest, HostedCallStart, HostedChunk, Placed, WhoIsRequest,
+};
 use cordon_proto::{AttestRequest, AttestResponse, WhoAmIResponse};
+use futures::StreamExt;
 use http::{HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
+use prost::Message;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock as AsyncRwLock;
@@ -108,6 +114,47 @@ impl HostApp {
         }
     }
 
+    async fn verify_attest_via_guest_call(
+        &self,
+        machine_id: &str,
+        claimed_mid_hash: &str,
+    ) -> std::result::Result<(), String> {
+        // Call back into `cordon-agent` over Virtax's privileged `Hosted/Call` channel
+        // (only served by virtax-init's guest service, unreachable to arbitrary guest code).
+        let start = HostedCallRequest {
+            request: Some(hosted_call_request::Request::Start(HostedCallStart {
+                machine: machine_id.to_owned(),
+                service: self.config.guest_service_name.clone(),
+                method: "/cordon.guest.Status/Inspect".to_owned(),
+            })),
+        };
+        let payload = HostedCallRequest {
+            request: Some(hosted_call_request::Request::Chunk(HostedChunk {
+                bytes: InspectRequest {}.encode_to_vec(),
+            })),
+        };
+        let mut worker = self.worker.clone();
+        let mut stream = worker
+            .call(futures::stream::iter(vec![start, payload]))
+            .await
+            .map_err(|s| format!("Hosted/Call Inspect failed: {}", s.message()))?
+            .into_inner();
+        let chunk = stream
+            .next()
+            .await
+            .ok_or_else(|| "Hosted/Call Inspect returned empty stream".to_owned())?
+            .map_err(|s| format!("Hosted/Call Inspect stream error: {}", s.message()))?;
+        let inspect = InspectResponse::decode(chunk.bytes.as_slice())
+            .map_err(|e| format!("decoding InspectResponse: {e}"))?;
+        if inspect.machine_id_file_hash != claimed_mid_hash {
+            return Err(format!(
+                "attestation mismatch: guest claimed '{}' but cordon-agent Inspect reported '{}'",
+                claimed_mid_hash, inspect.machine_id_file_hash
+            ));
+        }
+        Ok(())
+    }
+
     async fn resolve_caller(&self, req: &Request<Incoming>, peer: SocketAddr) -> Result<Placed, StatusCode> {
         let caller_ip = if self.allow_test_peer_header {
             req.headers()
@@ -173,6 +220,53 @@ impl HostApp {
                 Ok(v) => v,
                 Err(e) => return error_response(StatusCode::BAD_REQUEST, "invalid-json", &e.to_string(), false),
             };
+            // Validate 32-char lowercase hex machine-id hash (rejects trivial forged payloads like "deadbeef").
+            let mid_ok = attest_req.new_machine_id_hash.len() == 32
+                && attest_req
+                    .new_machine_id_hash
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit());
+            if !mid_ok {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-machine-id-hash",
+                    "new_machine_id_hash must be a 32-character hex string",
+                    true,
+                );
+            }
+            // Reject duplicate machine-id hashes already attested by another incarnation in the same workload.
+            {
+                let wl = workload_of(&placed);
+                let snap = self.store.snapshot();
+                for (other_id, other_inc) in &snap.incarnations {
+                    if other_id != &placed.id && other_inc.workload_id == wl {
+                        if let Some(hj) = &other_inc.hygiene_json {
+                            if hj.contains(&attest_req.new_machine_id_hash) {
+                                return error_response(
+                                    StatusCode::FORBIDDEN,
+                                    "duplicate-machine-id-hash",
+                                    "machine-id hash collides with another incarnation in this workload",
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // D15: Verify attestation by calling back into `cordon-agent` via Virtax's privileged `Hosted/Call`!
+            if self.config.verify_guest_call {
+                if let Err(reason) = self
+                    .verify_attest_via_guest_call(&placed.id, &attest_req.new_machine_id_hash)
+                    .await
+                {
+                    return error_response(
+                        StatusCode::FORBIDDEN,
+                        "attestation-verification-failed",
+                        &reason,
+                        true,
+                    );
+                }
+            }
             let hygiene_json = serde_json::to_string(&attest_req).unwrap_or_else(|_| "{}".to_owned());
             // If AutoPromote policy is active, acquire the workload drain barrier & cancel prior epoch
             // before transitioning so AutoPromote has the exact same linearizability guarantee as promote()!

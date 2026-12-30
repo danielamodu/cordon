@@ -227,6 +227,14 @@ impl Guest for CordonGuestService {
                         freeze_mode: freeze_mode.clone(),
                     };
 
+                    // Publish `last_machine_id_hash` BEFORE calling `/v1/attest` so when `cordon-host`
+                    // verifies attestation via `virtax.cluster.Hosted/Call` -> `/cordon.guest.Status/Inspect`,
+                    // it observes the newly regenerated 32-hex machine-id immediately (D15).
+                    {
+                        let mut st = state_arc.lock().unwrap();
+                        st.last_machine_id_hash = new_id.clone();
+                    }
+
                     let client = Self::fresh_http_client();
                     let url = format!("{}/v1/attest", cfg.host_url.trim_end_matches('/'));
                     loop {
@@ -242,7 +250,6 @@ impl Guest for CordonGuestService {
                                 {
                                     let mut st = state_arc.lock().unwrap();
                                     st.hygiene_runs += 1;
-                                    st.last_machine_id_hash = new_id;
                                     st.frozen = false;
                                 }
                                 linux_ops::thaw_workloads(&freeze_mode);

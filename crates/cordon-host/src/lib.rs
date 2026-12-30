@@ -10,11 +10,14 @@ pub mod mock_worker {
     use std::pin::Pin;
     use std::sync::{Arc, RwLock};
 
+    use cordon_proto::cordon::guest::InspectResponse;
+    use cordon_proto::virtax::cluster::hosted_call_request;
     use cordon_proto::virtax::cluster::hosted_server::{Hosted, HostedServer};
     use cordon_proto::virtax::cluster::{
         HostedCallRequest, HostedChunk, Placed, WhoIsRequest,
     };
-    use futures::Stream;
+    use futures::{Stream, StreamExt};
+    use prost::Message;
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::{Request, Response, Status, Streaming};
@@ -22,6 +25,7 @@ pub mod mock_worker {
     #[derive(Clone, Default)]
     pub struct MockHosted {
         by_ip: Arc<RwLock<HashMap<String, Placed>>>,
+        inspect_by_machine: Arc<RwLock<HashMap<String, InspectResponse>>>,
     }
 
     impl MockHosted {
@@ -31,6 +35,20 @@ pub mod mock_worker {
 
         pub fn register(&self, ip: impl Into<String>, placed: Placed) {
             self.by_ip.write().unwrap().insert(ip.into(), placed);
+        }
+
+        pub fn set_inspect(&self, machine_id: impl Into<String>, hash: impl Into<String>) {
+            let mid = machine_id.into();
+            self.inspect_by_machine.write().unwrap().insert(
+                mid.clone(),
+                InspectResponse {
+                    machine_id: mid,
+                    machine_id_file_hash: hash.into(),
+                    frozen: true,
+                    hygiene_runs: 1,
+                    last_hook: "HOOK_AFTER_START_FROM_POINT".to_owned(),
+                },
+            );
         }
 
         pub fn remove(&self, ip: &str) {
@@ -68,9 +86,27 @@ pub mod mock_worker {
 
         async fn call(
             &self,
-            _request: Request<Streaming<HostedCallRequest>>,
+            request: Request<Streaming<HostedCallRequest>>,
         ) -> Result<Response<Self::CallStream>, Status> {
-            Err(Status::unimplemented("mock Call not used in unit tests"))
+            let mut stream = request.into_inner();
+            let first = stream
+                .next()
+                .await
+                .ok_or_else(|| Status::invalid_argument("missing start frame"))??;
+            let Some(hosted_call_request::Request::Start(start)) = first.request else {
+                return Err(Status::invalid_argument("first frame must be Start"));
+            };
+            let inspect = self
+                .inspect_by_machine
+                .read()
+                .unwrap()
+                .get(&start.machine)
+                .cloned()
+                .ok_or_else(|| Status::not_found(format!("no inspect for {}", start.machine)))?;
+            let chunk = HostedChunk {
+                bytes: inspect.encode_to_vec(),
+            };
+            Ok(Response::new(Box::pin(futures::stream::iter(vec![Ok(chunk)]))))
         }
     }
 
