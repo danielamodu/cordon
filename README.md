@@ -14,7 +14,8 @@ Every figure below was captured live on a real Virtax `0.1.28` cluster (`m7i-fle
 | :--- | :--- | :--- |
 | **ECDSA Signing (`ChaCha12` userspace CSPRNG)** | **Private key `d` stolen live in <1 s** (`nonce_reused: true`, `pubkey_verified: true`) | **`0/10` nonce collisions**, key recovery fails |
 | **Node.js `v20.15.1` `crypto.randomBytes()` & `randomUUID()`** | **100% bit-for-bit identical across forks** (`pid: 1` never changes) | Detected & remediated via post-fork hygiene hook |
-| **Split-Brain Write Authority** | Both parent & child write concurrently | Live Virtax: standby `409`, post-promote parent `409` (survives `SIGKILL`); **1,000-req local mock harness: `0` stale writes accepted** |
+| **Split-Brain Write Authority** | Both parent & child write concurrently | Live Virtax **1,000-req cross-VM race** (`500` parent + `500` child across `promote()`): parent `500× 409`, child `500× 200`, **`0` stale writes accepted** (survives `SIGKILL`) |
+| **Host-Verified Guest Attestation (`Hosted/Call`)** | Self-asserted guest POSTs | `cordon-host` verifies `machine_id_hash` via Virtax `Hosted/Call` → `/cordon.guest.Status/Inspect`; live spoof tests return **`400` / `403`** |
 | **Direct Upstream Egress Bypass** | `5/5` direct connections succeed (`eth0=all`) | **`0/5` direct bypasses** (`eth0=none`), `100%` routed via `169.254.169.250` |
 | **Upstream Secret in Guest RAM / Environ** | Exposed (`1` hit in guest env) | **`0` hits in guest environ, `0` hits in guest RAM** |
 | **Post-Fork Zombie Keep-Alive Socket (cooperative `SIGHUP` client)** | **`3,006.18 ms`** (`TimeoutError`) | **`1.67 ms`** (`SIGHUP` pool reset on `HOOK_AFTER_START_FROM_POINT`) |
@@ -52,10 +53,10 @@ Cordon solves all four using Virtax's native extension surfaces — **with zero 
 ```
 
 ### Key Engineering Highlights
-1. **Unspoofable Identity (`WhoIs` gRPC, zero IP caching):** Every request to `169.254.169.250` calls `virtax.cluster.Hosted/WhoIs(peer_ip.to_canonical())` on `--worker=` to obtain Virtax's authoritative `Placed { id, name, labels, from }`. A forked child cannot forge its parent's identity or `X-Cordon-Epoch` header.
-2. **Zero-Race `cgroup2` Freeze Barrier & Identity-Verified Parent Watchdog:** Because Virtax's `enum Hook` has `BEFORE_CAPTURE`, `AFTER_START_FROM_POINT`, and `AFTER_WAKE` (no `AFTER_CAPTURE`), `cordon-agent` self-mounts `cgroup2`, freezes workloads on `BEFORE_CAPTURE`, and uses a pre-pause-safe (`300 ms`) watchdog that thaws **only** when `GET /v1/whoami` returns `200 OK` matching `pre_capture_machine_id`. Cloned watchdogs in child VMs detect the new `machine_id` and exit without thawing; only `AFTER_START_FROM_POINT` (detached from Virtax's 5 s `HOOK_WAIT` timeout) thaws the child after hygiene + `/v1/attest`.
-3. **Linearizable Fencing + Bounded In-Flight Drain:** `STANDBY` prevents split-brain before `promote()`. A per-workload `tokio::sync::RwLock` + per-`(workload, epoch)` `CancellationToken` drains or cancels prior-epoch in-flight requests before `Epoch + 1` commits to SQLite WAL (`synchronous=FULL`), while steady-state `/proxy/*` reads an immutable in-memory `AuthSnapshot` with **0 disk `fsync`s**.
-4. **Multi-Generation & Late-Fork Point Revocation:** `cordon-ctl revoke --point <pnt_id>` revokes all existing descendants recursively and records the Point in `revoked_points` so any future VM forked from that Point is immediately `REVOKED` (`403`).
+1. **Unspoofable Identity & Host-Verified Attestation (`WhoIs` + `Hosted/Call`):** Every request to `169.254.169.250` calls `virtax.cluster.Hosted/WhoIs(peer_ip.to_canonical())` on `--worker=` (zero IP caching) to obtain Virtax's authoritative `Placed { id, name, labels, from }`. On `/v1/attest`, `cordon-host` validates the 32-hex hash format, rejects duplicate hashes across incarnations, and calls back into the guest's privileged `cordon-agent` via `virtax.cluster.Hosted/Call` (`/cordon.guest.Status/Inspect`) so an unprivileged workload cannot forge attestation.
+2. **`cgroup2` Freeze Barrier & Identity-Verified Parent Watchdog:** Because Virtax's `enum Hook` has `BEFORE_CAPTURE`, `AFTER_START_FROM_POINT`, and `AFTER_WAKE` (no `AFTER_CAPTURE`), `cordon-agent` self-mounts `cgroup2`, freezes workloads on `BEFORE_CAPTURE`, and uses a pre-pause-safe (`300 ms`) watchdog that thaws **only** when `GET /v1/whoami` returns `200 OK` matching `pre_capture_machine_id` (re-checking cancellation after the await). Cloned watchdogs in child VMs detect the new `machine_id` and exit without thawing; only `AFTER_START_FROM_POINT` (detached from Virtax's 5 s `HOOK_WAIT` timeout) thaws the child after hygiene + `/v1/attest`.
+3. **Linearizable Fencing + Bounded In-Flight Drain:** `STANDBY` prevents split-brain before `promote()`. A per-workload `tokio::sync::RwLock` + per-`(workload, epoch)` `CancellationToken` (guarding both upstream headers and response body streaming) drains or cancels prior-epoch in-flight requests across `promote()`, `AutoPromote`, and `revoke_point()` before committing to SQLite WAL (`synchronous=FULL`), while steady-state `/proxy/*` reads an immutable in-memory `AuthSnapshot` with **0 disk `fsync`s**.
+4. **Multi-Generation & Late-Fork Point Revocation + Fail-Closed Secrets:** `cordon-ctl revoke --point <pnt_id>` revokes all existing descendants recursively and records the Point in `revoked_points` so any future VM forked from that Point is immediately `REVOKED` (`403`). Upstream secrets fail closed if misconfigured, and response secret headers are stripped before returning to the guest.
 
 ---
 
@@ -88,6 +89,7 @@ PRIVATE_IP=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") pr
 ./scripts/burst1-part2.sh
 ./scripts/burst2-bench.sh
 ./scripts/verify-ac7-ac8.sh
+./scripts/live-1000-fence.sh
 ```
 
 ---

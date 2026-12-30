@@ -10,8 +10,8 @@ All measurements below were captured live on **Virtax `0.1.28`** running on a si
 | :--- | :--- | :--- | :--- | :--- |
 | **AC1** | Live secp256k1 ECDSA fork exploit (Rust `ChaCha12` userspace CSPRNG) | **Private key `d` recovered live** (`nonce_reused: true`, `pubkey_verified: true`, `d = d38bd78d...acc27cb`) | **`0/10` nonce collisions**, `nonce_reused: false`, key recovery fails | `scripts/burst1-run.sh` + `scripts/burst2-bench.sh` |
 | **AC2** | Real runtime Fork-PRNG collision matrix on Virtax `Point` forks | Node `v20.15.1` `Math.random`, `crypto.randomBytes(16)`, `crypto.randomUUID()` **all collide 100%**; Python `random` collides | Documented below; Cordon `SIGHUP` resets userspace PRNGs on `HOOK_AFTER_START_FROM_POINT` | `scripts/burst1-part2.sh` |
-| **AC3** | Zero-race quarantine + post-fork hygiene (`cgroup2` freeze → hygiene → `/v1/attest` → thaw) | Clones inherit identical `/etc/machine-id` & run immediately | `freeze_mode: "cgroup2"`, distinct 128-bit `/etc/machine-id` per fork, `hygiene_ms = 6 ms`, `423 Locked` pre-attest | `scripts/burst1-part2.sh` |
-| **AC4** | Linearizable fencing (`STANDBY` → `promote()` → `FENCED`) | Split-brain: both parent & child write concurrently | Standby write `409 standby-not-promoted`; post-promote parent `409 stale-epoch` (`Connection: close`); **1,000-req race: `stale_writes_accepted = 0`** | `cordon-bench fence --local` + `scripts/burst1-part2.sh` |
+| **AC3** | Host-verified quarantine + post-fork hygiene (`cgroup2` freeze → hygiene → `Hosted/Call` `/v1/attest` → thaw) | Clones inherit identical `/etc/machine-id` & run immediately | `freeze_mode: "cgroup2"`, distinct 128-bit `/etc/machine-id`, `hygiene_ms = 6 ms`, `423 Locked` pre-attest; live `Hosted/Call` Inspect verification (`STANDBY`), spoofed attest rejected (`400` bad format, `403` hash mismatch) | `scripts/burst1-part2.sh` + `scripts/live-1000-fence.sh` |
+| **AC4** | Linearizable fencing (`STANDBY` → `promote()` → `FENCED`) | Split-brain: both parent & child write concurrently | Live Virtax **1,000-req concurrent cross-VM race** (`500` parent + `500` child across mid-race `promote()`): parent `500× 409`, child `500× 200`, **`stale_writes_accepted = 0`**, **`ledger_stale_rejections = 0`**; plus 1,000-req local mock-worker + crash harness (`stale_writes_accepted = 0`) | `scripts/live-1000-fence.sh` + `cordon-bench fence --local` |
 | **AC5** | Crash safety (`SIGKILL` `cordon-host` PID `21357` → auto-restart PID `22827`) | In-memory authority loses fencing state on crash | SQLite WAL in `$VIRTAX_DATA`: parent replay remains **`409`**, child remains **`200`** | `scripts/burst2-bench.sh` |
 | **AC6** | Network boundary (positive control vs `--egress eth0=none`) | Direct upstream bypass possible (`5/5` on positive control) | Positive control (`eth0=all`): **`5/5`** direct; Cordon VM (`eth0=none`): **`0/5`** direct, **`100%`** via `169.254.169.250` | `scripts/burst1-part2.sh` |
 | **AC7** | Secret non-possession scan (`/proc/<pid>/environ` + `/proc/<pid>/mem`, excluding scanner PID) | `baseline_env_hits = 1` (secret exposed in guest RAM/env) | **`cordon_guest_env_hits = 0`, `cordon_guest_ram_hits = 0`** | `scripts/verify-ac7-ac8.sh` |
@@ -51,7 +51,19 @@ Captured live on Virtax `0.1.28` by booting each runtime inside an OCI microVM, 
 ### 3.3 Instant Revocation Latency
 - `cordon-ctl revoke --machine <id>` → first `403 Forbidden` (measured via `vx machine exec curl`): **`117 ms`** (dominated by `vx machine exec` round-trip; host-side `AuthSnapshot` invalidation is sub-millisecond).
 
-### 3.4 1,000-Request Concurrent Fencing + Crash-Recovery Harness (`cordon-bench fence --local`)
+### 3.4 1,000-Request Concurrent Fencing Proofs
+
+#### Live Virtax `0.1.28` Cross-VM Race (`scripts/live-1000-fence.sh`, raw log in [`evidence/live-1000-fence.log`](evidence/live-1000-fence.log))
+Real parent VM (`mch_e9dda954de1ba1836d3f`, Epoch 1) and forked child VM (`mch_5e795f7b98d2276445a9`, Epoch 2) firing 1,000 concurrent writes through `169.254.169.250/proxy/ledger/write` → `upstream-ledger` VM (`10.64.0.2:8080`) while `cordon-ctl promote` executes mid-race:
+```text
+Child mch_5e795f7b98d2276445a9 state after real Hosted/Call Inspect verification: STANDBY (expected STANDBY)
+Live spoof tests: bad_format_http=400 (expected 400), mismatched_hosted_call_http=403 (expected 403)
+{"role": "parent", "n": 500, "counts": {"200": 0, "409": 500, "other": 0}}
+{"role": "child", "n": 500, "counts": {"200": 500, "409": 0, "other": 0}}
+LIVE_1000_FENCE_VERIFIED: workload=live-fence-1k-1798673374 total_accepted=501 epoch1_writes=1 epoch2_writes=500 ledger_stale_rejections=0 stale_writes_accepted=0
+```
+
+#### Local Mock-Worker + `SIGKILL` Crash-Recovery Harness (`cordon-bench fence --local`)
 ```text
 FENCE BENCHMARK PASS: total_requests=1000 accepted_entries=502 parent_ok=1 parent_fenced=499 child_standby=0 child_ok=500 crash_replay_status=409 late_fork_revoked_status=403 ledger_stale_rejections=0 stale_writes_accepted=0
 ```
