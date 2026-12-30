@@ -1,117 +1,227 @@
-# Cordon
+<div align="center">
+  <br />
+  <img src="assets/cordon-logo.png" alt="Cordon Logo" width="240" />
 
-**Virtax made live VM memory forking fast (90 ms). Cordon makes it safe.**
+  <h1>CORDON</h1>
 
-Cordon is a native Rust **host service + guest service** runtime layer for [Virtax](https://github.com/boxd-sh/virtax) that restores the uniqueness and security invariants broken by cloning live VM memory (`Point` forks): userspace randomness, external write authority, upstream secret isolation, `/etc/machine-id`, and stale pre-fork sockets.
+  <p><strong>Virtax made live VM memory forking fast (90 ms). Cordon makes it safe.</strong></p>
+
+  <p>
+    A native Rust <code>host_service</code> + <code>guest_service</code> runtime layer for
+    <a href="https://github.com/boxd-sh/virtax">Virtax</a> microVMs that restores<br />
+    uniqueness, write authority, and secret isolation after live <code>Point</code> forks.
+  </p>
+
+  <p>
+    <a href="#live-proof-summary">Live Proof</a> ·
+    <a href="#how-it-works">Architecture</a> ·
+    <a href="#verify-locally-60-seconds-0">Verify Locally (60s)</a> ·
+    <a href="#reproduce-live-on-virtax-0128">Run Live on Virtax</a> ·
+    <a href="BENCHMARKS.md">Benchmarks &amp; Raw Logs</a>
+  </p>
+
+  <p>
+    <img src="https://img.shields.io/badge/rust-1.80%2B-orange?style=flat-square" alt="Rust" />
+    <img src="https://img.shields.io/badge/virtax-0.1.28%20live%20verified-2ea043?style=flat-square" alt="Virtax 0.1.28" />
+    <img src="https://img.shields.io/badge/tests-10%2F10%20passing-2ea043?style=flat-square" alt="Tests Passing" />
+    <img src="https://img.shields.io/badge/stale%20writes-0%20%2F%201%2C000-0969da?style=flat-square" alt="0 Stale Writes" />
+    <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License Apache-2.0" />
+  </p>
+</div>
+
+<br />
 
 ---
 
-## Live Proof Summary (Measured on Virtax `0.1.28`)
+## The Problem (In 10 Seconds)
 
-Every figure below was captured live on a real Virtax `0.1.28` cluster (`m7i-flex.large`, Linux `7.0.0-1021-aws`, `/dev/kvm`) — see [BENCHMARKS.md](BENCHMARKS.md) and the committed raw logs in [`evidence/`](evidence/).
+When Virtax forks a running microVM from a `Point`, it clones **live RAM, CPU registers, open sockets, and userspace heap state** in ~90 ms.
 
-| Invariant | Naive Virtax Fork | With Cordon |
-| :--- | :--- | :--- |
-| **ECDSA Signing (`ChaCha12` userspace CSPRNG)** | **Private key `d` stolen live in <1 s** (`nonce_reused: true`, `pubkey_verified: true`) | **`0/10` nonce collisions**, key recovery fails |
-| **Node.js `v20.15.1` `crypto.randomBytes()` & `randomUUID()`** | **100% bit-for-bit identical across forks** (`pid: 1` never changes) | Detected & remediated via post-fork hygiene hook |
-| **Split-Brain Write Authority** | Both parent & child write concurrently | Live Virtax **1,000-req cross-VM race** (`500` parent + `500` child across `promote()`): parent `500× 409`, child `500× 200`, **`0` stale writes accepted** (survives `SIGKILL`) |
-| **Host-Verified Guest Attestation (`Hosted/Call`)** | Self-asserted guest POSTs | `cordon-host` verifies `machine_id_hash` via Virtax `Hosted/Call` → `/cordon.guest.Status/Inspect`; live spoof tests return **`400` / `403`** |
-| **Direct Upstream Egress Bypass** | `5/5` direct connections succeed (`eth0=all`) | **`0/5` direct bypasses** (`eth0=none`), `100%` routed via `169.254.169.250` |
-| **Upstream Secret in Guest RAM / Environ** | Exposed (`1` hit in guest env) | **`0` hits in guest environ, `0` hits in guest RAM** |
-| **Post-Fork Zombie Keep-Alive Socket (cooperative `SIGHUP` client)** | **`3,006.18 ms`** (`TimeoutError`) | **`1.67 ms`** (`SIGHUP` pool reset on `HOOK_AFTER_START_FROM_POINT`) |
-| **Proxy Overhead (`WhoIs` + `AuthSnapshot` + Secret Inject)** | `0.43 ms` p50 direct | **`1.17 ms` p50** (+`0.74 ms` overhead, `502.6 req/s`) |
-| **Guest Hygiene Latency (`cgroup2` freeze → attest → thaw)** | — | **`6–18 ms`** |
+Virtax's own [`build/fork` docs](https://docs.virtax.dev/build/fork#watch-out-for) warn what happens next: while the guest kernel reseeds `/dev/urandom`, **everything that must be unique in userspace and across the network is silently duplicated**:
+
+- **Cloned userspace PRNGs** → Node.js `crypto.randomBytes()`, `crypto.randomUUID()`, Python `random`, and Rust `ChaCha12` emit identical outputs across forks — enabling **live ECDSA private-key theft in <1 second**.
+- **Split-brain write authority** → Both parent and forked child believe they own the active lease and write concurrently to external APIs.
+- **Cloned secrets in RAM & Points** → API tokens stored in guest memory are duplicated into every snapshot and descendant VM.
+- **Duplicate `/etc/machine-id` & zombie keep-alive sockets** → Clones stall for seconds on dead pre-fork TCP sockets and collide on host identity.
+
+**Cordon fixes all four using Virtax's native `host_service`, `guest_service`, `WhoIs`, `Hosted/Call`, and eBPF `--egress` primitives — with zero changes to Virtax core.**
+
+<br />
 
 ---
 
-## What It Does
+## Live Proof Summary
 
-Virtax's `Point` primitive clones live RAM, CPU registers, open sockets, and userspace heap state in milliseconds. Virtax's own [`build/fork` documentation](https://docs.virtax.dev/build/fork#watch-out-for) warns that while the guest kernel reseeds `/dev/urandom`, **userspace PRNGs (OpenSSL DRBG in Node.js, `Math.random`, Python `random`, Rust `ChaCha12`), `/etc/machine-id`, stale keep-alive sockets, credentials in RAM, and external write authority are silently cloned.**
+Every number below was measured live on **Virtax `0.1.28`** (`m7i-flex.large`, Linux `7.0.0-1021-aws`, `/dev/kvm`). Full tables are in [BENCHMARKS.md](BENCHMARKS.md) and raw logs are committed in [`evidence/`](evidence/).
 
-Cordon solves all four using Virtax's native extension surfaces — **with zero modifications to Virtax core**:
+<br />
+
+| Invariant | Naive Virtax Fork | With Cordon | Raw Evidence |
+| :--- | :--- | :--- | :--- |
+| **ECDSA Signing (`ChaCha12` CSPRNG)** | **Private key `d` stolen live in <1 s** (`pubkey_verified: true`) | **`0/10` nonce collisions**; key recovery fails | [`ecdsa-naive.json`](evidence/ecdsa-naive.json) · [`ecdsa-cordon.json`](evidence/ecdsa-cordon.json) |
+| **Node.js `v20.15.1` `randomBytes` / `randomUUID`** | **100% bit-for-bit identical** across forks (`pid: 1` unchanged) | Detected & remediated via post-fork hygiene hook | [`burst1-part2.log`](evidence/burst1-part2.log) |
+| **Live 1,000-Req Cross-VM Fencing** | Split-brain: parent & child write concurrently | Parent **`500× 409`**, child **`500× 200`**, **`0` stale writes** (survives `SIGKILL`) | [`live-1000-fence.log`](evidence/live-1000-fence.log) |
+| **Host-Verified Attestation (`Hosted/Call`)** | Self-asserted guest POSTs | Verified via `Hosted/Call` → `Inspect`; spoofs rejected (**`400` / `403`**) | [`live-1000-fence.log`](evidence/live-1000-fence.log) |
+| **Direct Upstream Egress Bypass** | `5/5` direct connections succeed (`eth0=all`) | **`0/5` direct bypasses** (`eth0=none`); `100%` via `169.254.169.250` | [`burst1-part2.log`](evidence/burst1-part2.log) |
+| **Upstream Secret in Guest RAM / Env** | Exposed (`1` hit in guest environ) | **`0` hits in guest environ, `0` hits in guest RAM** | [`burst2-bench.log`](evidence/burst2-bench.log) |
+| **Zombie Keep-Alive Recovery** | **`3,006.18 ms`** (`TimeoutError`) | **`1.67 ms`** (`SIGHUP` pool reset on `AFTER_START_FROM_POINT`) | [`burst2-bench.log`](evidence/burst2-bench.log) |
+| **Proxy Overhead & Guest Hygiene** | `0.43 ms` p50 direct | **`1.17 ms` p50** (`+0.74 ms`, `502.6 req/s`) · Hygiene **`6–18 ms`** | [`burst2-bench.log`](evidence/burst2-bench.log) |
+
+<br />
+
+---
+
+## How It Works
 
 ```text
-  Parent VM (10.64.0.4, Epoch 1 -> FENCED)        Child VM (10.64.0.5, from: pnt_X -> ACTIVE Epoch 2)
-  ┌──────────────────────────┐                    ┌──────────────────────────────────────┐
-  │ cordon-agent (gRPC Guest)│                    │ cordon-agent (virtax.init.Guest)     │
-  │ before-capture: freeze   │  Point Fork (90ms) │ 1. Wakes FROZEN (cgroup2 / SIGSTOP)  │
-  │ parent-only /v1/whoami   │ ─────────────────> │ 2. Regenerates /etc/machine-id       │
-  │   watchdog thaws parent  │                    │ 3. Signals SIGHUP (PRNG + pool reset)│
-  └────────────┬─────────────┘                    │ 4. POST 169.254.169.250/v1/attest    │
-               │ --egress eth0=none               │ 5. Thaws workload ONLY after attest  │
-               ▼                                  └──────────────────┬───────────────────┘
-  ┌──────────────────────────────────────────────────────────────────▼───────────────────┐
-  │ cordon-host (Virtax host_service at 169.254.169.250:80, admin 127.0.0.1:9400)        │
-  │ 1. Unspoofable caller auth: gRPC virtax.cluster.Hosted/WhoIs(peer_ip) -> Placed      │
-  │ 2. State machine: QUARANTINED (423) -> STANDBY (409) -> ACTIVE -> FENCED / REVOKED   │
-  │ 3. Durable SQLite WAL ($VIRTAX_DATA) + 0-fsync AuthSnapshot + per-workload RwLock    │
-  │ 4. Strips guest Authorization/X-Cordon-*, injects host secret (Virtax secret store)  │
-  └──────────────────────────────────────────┬───────────────────────────────────────────┘
-                                             │ Real Upstream HTTP/TLS
-                                             ▼
-                                  Protected Upstream Ledger
+  Parent VM (Epoch 1 -> FENCED)                       Child VM (from: pnt_X -> STANDBY -> ACTIVE Epoch 2)
+  ┌──────────────────────────────┐                    ┌──────────────────────────────────────────┐
+  │ cordon-agent (guest_service) │                    │ cordon-agent (virtax.init.Guest)         │
+  │ BEFORE_CAPTURE:              │  Point Fork (90ms) │ 1. Wakes FROZEN (cgroup2 frozen=1)       │
+  │  - freeze workload (cgroup2) │ ─────────────────> │ 2. Regenerates /etc/machine-id (128-bit) │
+  │  - parent-only /v1/whoami    │                    │ 3. Resets PRNG/pools (SIGHUP + Netlink)  │
+  │    watchdog thaws parent     │                    │ 4. POST 169.254.169.250/v1/attest        │
+  └──────────────┬───────────────┘                    │ 5. Thaws ONLY after host verifies        │
+                 │ --egress eth0=none                 └────────────────────┬─────────────────────┘
+                 ▼                                                         ▼
+  ┌──────────────────────────────────────────────────────────────────────────────────────────────┐
+  │ cordon-host (Virtax host_service at 169.254.169.250:80 · admin 127.0.0.1:9400)               │
+  │                                                                                              │
+  │  1. Unspoofable Identity  -> Live gRPC Hosted/WhoIs(peer_ip) per request (0 IP caching)      │
+  │  2. Verified Attestation  -> Host calls back via Hosted/Call -> /cordon.guest.Status/Inspect │
+  │  3. Linearizable Fencing  -> QUARANTINED (423) -> STANDBY (409) -> ACTIVE -> FENCED/REVOKED  │
+  │  4. Durable + Fast Path   -> SQLite WAL ($VIRTAX_DATA) + 0-fsync AuthSnapshot + RwLock drain │
+  │  5. Zero-RAM Secrets      -> Strips guest auth/X-Cordon-*, injects host secret over TLS      │
+  └──────────────────────────────────────────────┬───────────────────────────────────────────────┘
+                                                 │ Real Upstream HTTP / TLS
+                                                 ▼
+                                      Protected Upstream Service
 ```
 
-### Key Engineering Highlights
-1. **Unspoofable Identity & Host-Verified Attestation (`WhoIs` + `Hosted/Call`):** Every request to `169.254.169.250` calls `virtax.cluster.Hosted/WhoIs(peer_ip.to_canonical())` on `--worker=` (zero IP caching) to obtain Virtax's authoritative `Placed { id, name, labels, from }`. On `/v1/attest`, `cordon-host` validates the 32-hex hash format, rejects duplicate hashes across incarnations, and calls back into the guest's privileged `cordon-agent` via `virtax.cluster.Hosted/Call` (`/cordon.guest.Status/Inspect`) so an unprivileged workload cannot forge attestation.
-2. **`cgroup2` Freeze Barrier & Identity-Verified Parent Watchdog:** Because Virtax's `enum Hook` has `BEFORE_CAPTURE`, `AFTER_START_FROM_POINT`, and `AFTER_WAKE` (no `AFTER_CAPTURE`), `cordon-agent` self-mounts `cgroup2`, freezes workloads on `BEFORE_CAPTURE`, and uses a pre-pause-safe (`300 ms`) watchdog that thaws **only** when `GET /v1/whoami` returns `200 OK` matching `pre_capture_machine_id` (re-checking cancellation after the await). Cloned watchdogs in child VMs detect the new `machine_id` and exit without thawing; only `AFTER_START_FROM_POINT` (detached from Virtax's 5 s `HOOK_WAIT` timeout) thaws the child after hygiene + `/v1/attest`.
-3. **Linearizable Fencing + Bounded In-Flight Drain:** `STANDBY` prevents split-brain before `promote()`. A per-workload `tokio::sync::RwLock` + per-`(workload, epoch)` `CancellationToken` (guarding both upstream headers and response body streaming) drains or cancels prior-epoch in-flight requests across `promote()`, `AutoPromote`, and `revoke_point()` before committing to SQLite WAL (`synchronous=FULL`), while steady-state `/proxy/*` reads an immutable in-memory `AuthSnapshot` with **0 disk `fsync`s**.
-4. **Multi-Generation & Late-Fork Point Revocation + Fail-Closed Secrets:** `cordon-ctl revoke --point <pnt_id>` revokes all existing descendants recursively and records the Point in `revoked_points` so any future VM forked from that Point is immediately `REVOKED` (`403`). Upstream secrets fail closed if misconfigured, and response secret headers are stripped before returning to the guest.
+<br />
+
+### Four Engineering Pillars
+
+1. **Unspoofable Identity & Host-Verified Attestation**
+   - Every request to `169.254.169.250` calls `virtax.cluster.Hosted/WhoIs(peer_ip.to_canonical())` over the worker UDS — never trusting guest-supplied IDs or cached IPs.
+   - On `/v1/attest`, `cordon-host` validates the 32-hex hash format, rejects duplicate hashes across incarnations, and calls back into `cordon-agent` via Virtax's privileged `Hosted/Call` (`/cordon.guest.Status/Inspect`) so unprivileged guest code cannot forge attestation.
+
+2. **`cgroup2` Freeze Barrier & Parent-Only Watchdog**
+   - Virtax's `enum Hook` has `BEFORE_CAPTURE`, `AFTER_START_FROM_POINT`, and `AFTER_WAKE` (no `AFTER_CAPTURE`).
+   - `cordon-agent` self-mounts `cgroup2`, polls `cgroup.events` for `frozen 1` on `BEFORE_CAPTURE`, and starts a `300 ms`-delayed watchdog that thaws **only** when `GET /v1/whoami` returns `200 OK` matching `pre_capture_machine_id`.
+   - Cloned watchdogs in child VMs see the new `machine_id` and exit without thawing; only the generation-guarded `AFTER_START_FROM_POINT` pipeline thaws the child after `/etc/machine-id` regeneration + verified `/v1/attest`.
+
+3. **Linearizable Fencing & Bounded In-Flight Drain**
+   - Forked children attest into `STANDBY` (`409 standby-not-promoted`) rather than silently becoming dual writers.
+   - `promote()`, `AutoPromote`, and `revoke_point()` acquire a per-workload `tokio::sync::RwLock` and trigger per-`(workload, epoch)` `CancellationToken`s (covering both upstream headers and response body streaming) before committing `Epoch + 1` to SQLite WAL (`synchronous=FULL`).
+   - Steady-state `/proxy/*` reads an immutable in-memory `AuthSnapshot` (**0 disk `fsync`s**).
+
+4. **Automatic Multi-Generation Revocation & Zero-RAM Secrets**
+   - `store.rs::register_or_get` automatically records `point_lineage` when new fork Points appear on a workload, so `cordon-ctl revoke --point <pnt>` recursively revokes children, grandchildren, and any future late forks (`403`).
+   - Guests run with `--egress eth0=none` and never receive upstream credentials; `cordon-host` injects secrets from Virtax's secret store, fails closed if misconfigured, and strips `Authorization` / `Set-Cookie` / `X-Cordon-*` headers on responses.
+
+<br />
 
 ---
 
-## How to Run It
+## Verify Locally (60 Seconds, $0)
 
-### 1. Local Verification (`$0`, Windows or Linux — no Virtax cluster required)
-Runs unit tests, `MockHosted` proxy integration tests, ECDSA `ChaCha12` key-recovery proof, and the 1,000-request concurrent fencing + `SIGKILL` crash-recovery harness:
+No Virtax cluster, Linux host, or AWS account required — runs on **Linux, macOS, or Windows** (`protoc` is vendored via `protoc-bin-vendored`):
+
 ```bash
+git clone https://github.com/danielamodu/cordon.git
+cd cordon
+
+# 1. Run all 10 unit + integration tests
+#    (MockHosted WhoIs, Hosted/Call spoof rejection, auto multi-gen lineage,
+#     hung-upstream drain barrier, parent-only watchdog, ECDSA key recovery)
 cargo test --workspace
+
+# 2. Run zero-warning clippy check
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 3. Run the 1,000-request concurrent fencing + SIGKILL crash-recovery harness
 cargo run -p cordon-bench -- fence --local --requests 1000
 ```
 
-### 2. Live on a Virtax Single-Node Server (Linux x86-64 or arm64, KVM + kernel ≥ 6.17)
+**Expected output:**
+```text
+test result: ok. 10 passed; 0 failed
+FENCE BENCHMARK PASS: total_requests=1000 accepted_entries=502 parent_ok=1 parent_fenced=499 child_standby=0 child_ok=500 crash_replay_status=409 late_fork_revoked_status=403 ledger_stale_rejections=0 stale_writes_accepted=0
+```
+
+<br />
+
+---
+
+## Reproduce Live on Virtax `0.1.28`
+
+**Prerequisites:** Linux host (`x86_64` or `aarch64`) with `/dev/kvm`, kernel `≥ 6.17`, and `≥ 64 GiB` disk. All scripts auto-detect your private ENI IP and CPU architecture — **0 hardcoded IPs**.
+
+### Step 1 — Install toolchain & bring up single-node Virtax `0.1.28`
 ```bash
-# 1. Install build tools, rustup (musl), crane registry, and vx
 ./scripts/setup-a1-metal.sh
-
-# 2. Bring up single-node Virtax cluster
 ./scripts/install-virtax-one.sh
+```
 
-# 3. Compile static musl binaries & push FROM scratch OCI images to local crane registry
+### Step 2 — Build static `musl` binaries & push OCI images to local `crane` registry
+```bash
 PRIVATE_IP=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')
 ./scripts/push-images.sh "${PRIVATE_IP}:5000"
-
-# 4. Deploy upstream-ledger VM, Virtax secret store, cordon-host, and cordon-agent
-./scripts/deploy-cordon-live.sh
-
-# 5. Run live Attack -> Defense proofs & benchmarks
-./scripts/burst1-run.sh
-./scripts/burst1-part2.sh
-./scripts/burst2-bench.sh
-./scripts/verify-ac7-ac8.sh
-./scripts/live-1000-fence.sh
 ```
+
+### Step 3 — Deploy `upstream-ledger` VM, Virtax secrets, `cordon-host`, and `cordon-agent`
+```bash
+./scripts/deploy-cordon-live.sh
+```
+
+### Step 4 — Run the live Attack → Defense verification suite
+```bash
+./scripts/burst1-run.sh        # AC1: Live ECDSA key theft vs Cordon defense
+./scripts/burst1-part2.sh      # AC2, AC3, AC6: PRNG matrix, cgroup2 hygiene, egress boundary
+./scripts/burst2-bench.sh      # AC5 + latency p50/p99, SIGKILL crash safety, revocation
+./scripts/verify-ac7-ac8.sh    # AC7, AC8: Guest RAM/environ 0-hit scan & zombie-socket recovery
+./scripts/live-1000-fence.sh   # AC3, AC4: Live Hosted/Call spoof tests + 1,000-req cross-VM race
+```
+
+> **Quick 2-minute end-to-end live demo:** once Steps 1–3 are complete, run `./scripts/live-video-demo.sh` to watch the full exploit → defense → crash-safe fencing → RAM scan sequence live.
+
+<br />
 
 ---
 
 ## What Was Built During the Hackathon
 
 **100% of Cordon was written from scratch during the Virtax Holiday Hackathon (Dec 30, 2026 – Jan 2, 2027):**
-- `crates/cordon-proto/` — `tonic`/`prost` bindings for Virtax `Hosted`, `Guest`, `Cluster`, and `cordon.guest.Status` protos (vendored Virtax protos carry their upstream Apache-2.0 `proto/LICENSE`).
-- `crates/cordon-host/` — Native Virtax `host_service` (`169.254.169.250`), SQLite WAL fencing & lineage store, `AuthSnapshot`, `RwLock` drain barrier, `CancellationToken`, HTTP→TLS credential proxy, buffered JSONL audit log, and admin API.
-- `crates/cordon-agent/` — Native Virtax `guest_service` (`virtax.init.Guest`), `cgroup2` self-mount + convergent `SIGSTOP` freezer, parent-only watchdog, detached attestation loop, atomic `/etc/machine-id` regeneration, Netlink `SOCK_DESTROY`, and `SIGHUP` hygiene signaling.
-- `crates/cordon-ctl/` — Operator CLI (`status`, `promote`, `revoke`, `lineage`, `audit`).
-- `crates/cordon-bench/` — Live secp256k1 ECDSA nonce-reuse key-recovery attacker (`k256`) and 1,000-request concurrent fencing + crash-recovery harness.
-- `workloads/` — `upstream-ledger`, `ecdsa-signer`, and Node.js / Python / Go fork-PRNG probes.
-- `deploy/` & `scripts/` — Single-node Virtax config, `FROM scratch` `crane` packaging, and automated live verification suite.
+
+<br />
+
+| Path | Description |
+| :--- | :--- |
+| [`crates/cordon-proto/`](crates/cordon-proto/) | `tonic`/`prost` bindings for Virtax `Hosted`, `Guest`, `Cluster`, and `cordon.guest.Status` protos |
+| [`crates/cordon-host/`](crates/cordon-host/) | Native Virtax `host_service` (`169.254.169.250`), SQLite WAL store, `AuthSnapshot`, `RwLock` drain barrier, `Hosted/Call` verifier, HTTP→TLS secret proxy, JSONL audit log |
+| [`crates/cordon-agent/`](crates/cordon-agent/) | Native Virtax `guest_service` (`virtax.init.Guest`), `cgroup2` self-mount + `frozen=1` poll, parent-only watchdog, generation-guarded detached attestation, `/etc/machine-id` regen, Netlink `SOCK_DESTROY` + `SIGHUP` |
+| [`crates/cordon-ctl/`](crates/cordon-ctl/) | Operator CLI (`status`, `promote`, `revoke`, `lineage`, `audit`) |
+| [`crates/cordon-bench/`](crates/cordon-bench/) | Live secp256k1 ECDSA nonce-reuse key-recovery attacker (`k256`) & 1,000-request concurrent fencing + crash harness |
+| [`workloads/`](workloads/) | `upstream-ledger`, `ecdsa-signer` (`ChaCha12` userspace CSPRNG), and Node.js / Python / Go fork-PRNG probes |
+| [`deploy/`](deploy/) & [`scripts/`](scripts/) | Pinned Virtax `0.1.28` single-node manifest, `FROM scratch` `crane` packaging, and automated live verification suite |
+| [`evidence/`](evidence/) | Committed raw live logs and JSON outputs from Virtax `0.1.28` |
+
+<br />
 
 ---
 
 ## Honest Scope & Limitations
-- **Single-worker authority:** `cordon-host` persists fencing state in local `$VIRTAX_DATA` SQLite WAL (single-worker cluster). Multi-worker deployment requires replicating `workloads` / `revoked_points` over Raft or a shared store.
-- **HTTP/TLS proxy in v1:** Cordon proxies HTTP/1.1 with host-originated `rustls` TLS; wire-protocol database auth proxying (e.g. Postgres SCRAM-SHA-256) is out of scope for v1.
-- **Userspace PRNG reset requires cooperative signal handling (or worker recycle):** Because `CONFIG_INET_DIAG_DESTROY` is absent in Virtax's stock guest kernel and userspace DRBGs cannot be safely mutated out-of-band without runtime cooperation, workloads must handle `SIGHUP` (standard reload convention) or run under a supervisor recycled on `SIGHUP`.
+
+- **Single-worker authority:** `cordon-host` persists fencing state in local `$VIRTAX_DATA` SQLite WAL (designed for single-worker clusters). Multi-worker deployment requires replicating `workloads` / `revoked_points` via Raft or a shared store.
+- **HTTP/TLS proxy in v1:** Cordon proxies HTTP/1.1 with host-originated `rustls` TLS; wire-protocol database auth proxying (e.g. Postgres SCRAM-SHA-256) is intentionally out of scope for v1.
+- **Cooperative PRNG/pool reset:** Virtax's stock guest kernel omits `CONFIG_INET_DIAG_DESTROY` (`ss -K` returns `EINVAL`), and userspace DRBGs cannot be mutated safely out-of-band without runtime cooperation. Workloads must handle `SIGHUP` (standard reload convention) or run under a supervisor recycled on `SIGHUP`.
 - **Secret non-possession scope:** Upstream credentials are never delivered to guest workloads and scan at `0` hits in guest `/proc/<pid>/{environ,mem}`, assuming the application does not receive credentials through another out-of-band channel.
 
+<br />
+
+---
+
 ## License
-Apache-2.0. Vendored Virtax `.proto` definitions in `proto/` retain their original Apache-2.0 license (`proto/LICENSE`).
+
+Apache-2.0. Vendored Virtax `.proto` definitions in [`proto/`](proto/) retain their upstream Apache-2.0 license ([`proto/LICENSE`](proto/LICENSE)).
