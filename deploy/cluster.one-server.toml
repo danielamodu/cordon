@@ -6,6 +6,10 @@
 #   - at/range = ENI private IP (never 127.0.0.1!)
 #   - cordon-host `at` = 169.254.169.250 (avoids shadowing AWS EC2 IMDSv2 at 169.254.169.254)
 
+[release]
+url = "https://storage.googleapis.com/virtax-releases"
+version = "0.1.28"
+
 [cluster]
 name = "cordon-single"
 

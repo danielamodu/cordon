@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-export VIRTAX_API="172.31.23.68"
-export VIRTAX_API_KEY="$(cat "$HOME/virtax-one/.virtax-state/api-key")"
+export VIRTAX_API="${VIRTAX_API:-$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')}"
+export VIRTAX_API_KEY="${VIRTAX_API_KEY:-$(cat "$HOME/virtax-one/.virtax-state/api-key")}"
 
 mkdir -p "$HOME/cordon/artifacts/burst1"
 LOG="$HOME/cordon/artifacts/burst1/burst1-part2.log"
@@ -32,16 +32,16 @@ PORT_NUM=$(vx port list --json | jq -r '.ports[]? // .[] | select(.name=="upstre
 echo "=== [1] Checking upstream-ledger reachability ==="
 echo "upstream-ledger: id=$LMCH overlay=${LIP}:8080 public_port=${PORT_NUM}"
 curl -fsS "http://${LIP}:8080/healthz" && echo " (host -> overlay OK)"
-curl -fsS --max-time 2 "http://13.62.230.49:${PORT_NUM}/healthz" && echo " (public IP -> vx port OK)" || echo " (public hairpin blocked by AWS SG)"
+curl -fsS --max-time 2 "http://${PUBLIC_IP:-${VIRTAX_API}}:${PORT_NUM}/healthz" && echo " (public IP -> vx port OK)" || echo " (public hairpin blocked by AWS SG)"
 
 # Point cordon-host ledger route at upstream-ledger overlay IP (10.64.0.2:8080) and reconcile
 cd "$HOME/virtax-one"
-if grep -q "172.31.23.68:" cluster.toml || grep -q "http://10.64.0.2:8080" cluster.toml; then
+if grep -q "${VIRTAX_API}:" cluster.toml || grep -q "http://10.64.0.2:8080" cluster.toml; then
   for m in $(vx machine list --json | jq -r '.machines[]? // .[] | .id' 2>/dev/null || true); do
     vx machine stop "$m" 2>/dev/null || true
   done
   sleep 4
-  sed -i -E "s|http://172\.31\.23\.68:[0-9]+|http://${LIP}:8080|g" cluster.toml
+  sed -i -E "s|http://${VIRTAX_API}:[0-9]+|http://${LIP}:8080|g" cluster.toml
   ./virtax-install up cluster.toml >/dev/null
   for m in $(vx machine list --json | jq -r '.machines[]? // .[] | select(.name!="upstream-ledger") | .id' 2>/dev/null || true); do
     vx machine remove "$m" --disks all 2>/dev/null || true
@@ -63,7 +63,7 @@ M_POS=$(vx machine create "$(copy_disk "$WDISK" pos-ctrl)" --name pos-ctrl --cpu
   --net "eth0=${NET}" --wait --json -- sleep 600 | jq -r .id)
 POS_OK=0
 for i in $(seq 1 5); do
-  if vx machine exec "$M_POS" -- curl -fsS --max-time 3 "http://13.62.230.49:${PORT_NUM}/healthz" >/dev/null 2>&1; then
+  if vx machine exec "$M_POS" -- curl -fsS --max-time 3 "http://${PUBLIC_IP:-${VIRTAX_API}}:${PORT_NUM}/healthz" >/dev/null 2>&1; then
     POS_OK=$((POS_OK + 1))
   fi
 done
@@ -86,7 +86,7 @@ vx machine exec "$M_CORD" -- curl -sS http://169.254.169.250/v1/whoami && echo "
 echo "Parent direct bypass attempts (--egress eth0=none -> public ledger port, MUST BE 0/5):"
 NEG_OK=0
 for i in $(seq 1 5); do
-  if vx machine exec "$M_CORD" -- curl -fsS --max-time 2 "http://13.62.230.49:${PORT_NUM}/healthz" >/dev/null 2>&1; then
+  if vx machine exec "$M_CORD" -- curl -fsS --max-time 2 "http://${PUBLIC_IP:-${VIRTAX_API}}:${PORT_NUM}/healthz" >/dev/null 2>&1; then
     NEG_OK=$((NEG_OK + 1))
   fi
 done

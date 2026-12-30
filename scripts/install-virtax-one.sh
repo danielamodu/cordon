@@ -29,8 +29,11 @@ rm -f cluster.toml
 ./virtax-install init --example single-node
 
 sed -i \
+  -e 's|version = "latest"|version = "0.1.28"|g' \
   -e "s|ubuntu@203.0.113.10|ubuntu@${IP}|g" \
+  -e "s|ubuntu@192.0.2.10|ubuntu@${IP}|g" \
   -e "s|203.0.113.10|${IP}|g" \
+  -e "s|192.0.2.10|${IP}|g" \
   -e "s|eth0|${NIC}|g" \
   -e "s|64GiB|28GiB|g" \
   cluster.toml

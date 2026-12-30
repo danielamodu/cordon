@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-export VIRTAX_API="172.31.23.68"
-export VIRTAX_API_KEY="$(cat "$HOME/virtax-one/.virtax-state/api-key")"
+export VIRTAX_API="${VIRTAX_API:-$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')}"
+export VIRTAX_API_KEY="${VIRTAX_API_KEY:-$(cat "$HOME/virtax-one/.virtax-state/api-key")}"
 
-IP="172.31.23.68"
+IP="${VIRTAX_API}"
 REG="${IP}:5000"
 
 echo "[1/6] Registering local crane registry credential (${REG})..."

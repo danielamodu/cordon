@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-export VIRTAX_API="172.31.23.68"
-export VIRTAX_API_KEY="$(cat "$HOME/virtax-one/.virtax-state/api-key")"
+export VIRTAX_API="${VIRTAX_API:-$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')}"
+export VIRTAX_API_KEY="${VIRTAX_API_KEY:-$(cat "$HOME/virtax-one/.virtax-state/api-key")}"
 
 mkdir -p "$HOME/cordon/artifacts/burst1"
 LOG="$HOME/cordon/artifacts/burst1/burst1-live.log"
@@ -29,8 +29,8 @@ cp "${BIN_DIR}/ecdsa-signer" "${WDIR}/ecdsa-signer"
 cp "${BIN_DIR}/upstream-ledger" "${WDIR}/upstream-ledger"
 cp -r "$HOME/cordon/workloads/prng-probes" "${WDIR}/prng-probes"
 cp "$HOME/cordon/deploy/Dockerfile.workload" "${WDIR}/Dockerfile"
-sudo docker build -t 172.31.23.68:5000/cordon-workload:2 "${WDIR}"
-sudo docker push 172.31.23.68:5000/cordon-workload:2
+sudo docker build -t ${VIRTAX_API}:5000/cordon-workload:2 "${WDIR}"
+sudo docker push ${VIRTAX_API}:5000/cordon-workload:2
 rm -rf "${WDIR}"
 
 # Clean up any prior test VMs
@@ -41,7 +41,7 @@ done
 
 WDISK=$(vx disk list --json | jq -r '.disks[]? // .[] | select(.name=="cordon-workload-v2") | .id' | head -n1 || true)
 if [ -z "$WDISK" ]; then
-  WDISK=$(vx disk from-image 172.31.23.68:5000/cordon-workload:2 --name cordon-workload-v2 --json | jq -r .id)
+  WDISK=$(vx disk from-image ${VIRTAX_API}:5000/cordon-workload:2 --name cordon-workload-v2 --json | jq -r .id)
   vx disk wait "$WDISK"
 fi
 echo "WDISK=$WDISK"
@@ -72,8 +72,8 @@ PORT_ID=$(vx port list --json | jq -r '.ports[]? // .[] | select(.name=="upstrea
 vx port route "$PORT_ID" --to "${LMCH}:eth0:8080"
 PORT_NUM=$(vx port get "$PORT_ID" --json | jq -r .port)
 sleep 1
-echo "upstream-ledger: id=${LMCH} overlay=${LIP}:8080 public=172.31.23.68:${PORT_NUM}"
-curl -fsS "http://172.31.23.68:${PORT_NUM}/healthz" && echo " (public port OK)"
+echo "upstream-ledger: id=${LMCH} overlay=${LIP}:8080 public=${VIRTAX_API}:${PORT_NUM}"
+curl -fsS "http://${VIRTAX_API}:${PORT_NUM}/healthz" && echo " (public port OK)"
 
 NET=$(vx network create --name "cordon-burst1-$(date +%s)" --json | jq -r .id)
 echo "TEST_NET=$NET"
@@ -113,7 +113,7 @@ echo "Parent protected write via Cordon proxy (Epoch 1):"
 vx machine exec "$M_CORD" -- curl -sS -i -X POST http://169.254.169.250/proxy/ledger/write -d '{"from":"parent-epoch-1"}' | head -n 12
 echo ""
 echo "Parent direct bypass attempt to upstream-ledger (MUST FAIL with --egress eth0=none):"
-vx machine exec "$M_CORD" -- curl -sS --max-time 2 "http://172.31.23.68:${PORT_NUM}/healthz" && echo "UNEXPECTED_BYPASS" || echo "DIRECT_BYPASS_BLOCKED_OK"
+vx machine exec "$M_CORD" -- curl -sS --max-time 2 "http://${VIRTAX_API}:${PORT_NUM}/healthz" && echo "UNEXPECTED_BYPASS" || echo "DIRECT_BYPASS_BLOCKED_OK"
 
 P_CORD=$(vx machine capture "$M_CORD" --name cordon-signer-pnt --json | jq -r .id)
 vx point wait "$P_CORD"
