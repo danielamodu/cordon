@@ -359,7 +359,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "cordon-proto",
  "reqwest",
  "serde",
  "serde_json",
@@ -372,7 +371,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
- "clap",
  "cordon-proto",
  "futures",
  "http",

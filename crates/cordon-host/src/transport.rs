@@ -1,4 +1,6 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
+#[cfg(not(unix))]
+use anyhow::anyhow;
 use tonic::transport::{Channel, Endpoint};
 
 /// Connect to the Virtax worker `Hosted` gRPC service.
