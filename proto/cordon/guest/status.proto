@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+package cordon.guest;
+
+service Status {
+  rpc Inspect(InspectRequest) returns (InspectResponse);
+}
+
+message InspectRequest {}
+
+message InspectResponse {
+  string machine_id = 1;
+  string machine_id_file_hash = 2;
+  bool frozen = 3;
+  uint64 hygiene_runs = 4;
+  string last_hook = 5;
+}
