@@ -1,0 +1,419 @@
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use cordon_host::audit::AuditLogger;
+use cordon_host::config::{HostConfig, OnForkPolicy, RouteConfig};
+use cordon_host::mock_worker::MockHosted;
+use cordon_host::server::HostApp;
+use cordon_host::store::Store;
+use cordon_host::transport::connect_worker;
+use cordon_proto::virtax::cluster::hosted_client::HostedClient;
+use cordon_proto::virtax::cluster::Placed;
+use cordon_proto::{AttestRequest, WhoAmIResponse};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpListener;
+
+#[derive(Debug, Clone)]
+struct CapturedUpstreamReq {
+    auth: Option<String>,
+    cordon_machine: Option<String>,
+    cordon_epoch: Option<String>,
+    forged_header: Option<String>,
+}
+
+async fn spawn_mock_upstream() -> (
+    std::net::SocketAddr,
+    Arc<Mutex<Vec<CapturedUpstreamReq>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_clone);
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        let hdrs = req.headers();
+                        let cap = CapturedUpstreamReq {
+                            auth: hdrs
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned),
+                            cordon_machine: hdrs
+                                .get("x-cordon-machine")
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned),
+                            cordon_epoch: hdrs
+                                .get("x-cordon-epoch")
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned),
+                            forged_header: hdrs
+                                .get("x-cordon-forged")
+                                .and_then(|v| v.to_str().ok())
+                                .map(ToOwned::to_owned),
+                        };
+                        seen.lock().unwrap().push(cap);
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(br#"{"accepted":true}"#)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    (addr, seen, handle)
+}
+
+#[tokio::test]
+async fn proxy_integration_enforces_quarantine_standby_fencing_and_secret_injection() {
+    let secret_env = "CORDON_TEST_PROXY_SECRET";
+    let secret_val = "SENTINEL_CORDON_PROXY_9999";
+    std::env::set_var(secret_env, secret_val);
+
+    let (upstream_addr, seen, upstream_handle) = spawn_mock_upstream().await;
+
+    let mock_worker = MockHosted::new();
+    let mut labels = HashMap::new();
+    labels.insert("cordon.workload".to_owned(), "ledger-writer".to_owned());
+    mock_worker.register(
+        "10.64.0.2",
+        Placed {
+            id: "mch_parent".to_owned(),
+            name: "parent".to_owned(),
+            labels: labels.clone(),
+            from: None,
+            ..Default::default()
+        },
+    );
+    mock_worker.register(
+        "10.64.0.3",
+        Placed {
+            id: "mch_child".to_owned(),
+            name: "child".to_owned(),
+            labels,
+            from: Some("pnt_snap_1".to_owned()),
+            ..Default::default()
+        },
+    );
+    let (worker_addr, worker_handle) = mock_worker.spawn_tcp().await;
+
+    let tmp = std::env::temp_dir().join(format!("cordon-proxy-int-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(&tmp.join("cordon.db")).unwrap();
+    let audit = AuditLogger::start(tmp.join("audit.jsonl"));
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        "ledger".to_owned(),
+        RouteConfig {
+            upstream: format!("http://{upstream_addr}"),
+            fenced: true,
+            secret_header: Some("Authorization".to_owned()),
+            secret_env: Some(secret_env.to_owned()),
+            secret_prefix: Some("Bearer ".to_owned()),
+            require_label: None,
+        },
+    );
+    let cfg = HostConfig {
+        on_fork: OnForkPolicy::Standby,
+        require_attest: false,
+        routes,
+        ..Default::default()
+    };
+
+    let ch = connect_worker(&format!("tcp://{worker_addr}")).await.unwrap();
+    let app = HostApp::new(store, cfg, HostedClient::new(ch), audit, true).unwrap();
+
+    let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data_addr = data_listener.local_addr().unwrap();
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+
+    let data_handle = tokio::spawn(app.clone().serve_data(data_listener));
+    let admin_handle = tokio::spawn(app.clone().serve_admin(admin_listener));
+
+    // Reuse one reqwest client (HTTP/1.1 keep-alive pool) to prove fenced parent is rejected even on reused connections.
+    let parent_client = reqwest::Client::builder().http1_only().build().unwrap();
+    let child_client = reqwest::Client::builder().http1_only().build().unwrap();
+    let admin_client = reqwest::Client::new();
+
+    // 1. Parent (Epoch 1) writes successfully; guest-forged X-Cordon-* and Authorization are stripped; real secret injected.
+    let r1 = parent_client
+        .post(format!("http://{data_addr}/proxy/ledger/write"))
+        .header("x-cordon-test-peer", "10.64.0.2")
+        .header("x-cordon-epoch", "999")
+        .header("x-cordon-forged", "evil")
+        .header("authorization", "Bearer FAKE_GUEST_TOKEN")
+        .body(r#"{"tx":1}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status().as_u16(), 200);
+    let r1_body = r1.text().await.unwrap();
+    assert!(!r1_body.contains(secret_val), "guest must never see secret");
+
+    {
+        let log = seen.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].auth.as_deref(), Some("Bearer SENTINEL_CORDON_PROXY_9999"));
+        assert_eq!(log[0].cordon_machine.as_deref(), Some("mch_parent"));
+        assert_eq!(log[0].cordon_epoch.as_deref(), Some("1"));
+        assert_eq!(log[0].forged_header, None, "forged X-Cordon-* must be stripped");
+    }
+
+    // 2. Forked child hits /proxy/ledger BEFORE attestation -> 423 Locked (QUARANTINED).
+    let r_q = child_client
+        .post(format!("http://{data_addr}/proxy/ledger/write"))
+        .header("x-cordon-test-peer", "10.64.0.3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_q.status().as_u16(), 423);
+
+    // 3. Quarantined child can still call GET /v1/whoami.
+    let who: WhoAmIResponse = child_client
+        .get(format!("http://{data_addr}/v1/whoami"))
+        .header("x-cordon-test-peer", "10.64.0.3")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(who.machine_id, "mch_child");
+    assert_eq!(who.state, "QUARANTINED");
+
+    // 4. Child attests -> moves to STANDBY (still rejected 409 on fenced write until promoted!).
+    let r_att = child_client
+        .post(format!("http://{data_addr}/v1/attest"))
+        .header("x-cordon-test-peer", "10.64.0.3")
+        .json(&AttestRequest {
+            new_machine_id_hash: "deadbeef".to_owned(),
+            sockets_destroyed: 2,
+            signaled_pids: vec![42],
+            hook_moment: "HOOK_AFTER_START_FROM_POINT".to_owned(),
+            hygiene_ms: 5,
+            freeze_mode: "cgroup2".to_owned(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_att.status().as_u16(), 200);
+
+    let r_standby = child_client
+        .post(format!("http://{data_addr}/proxy/ledger/write"))
+        .header("x-cordon-test-peer", "10.64.0.3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_standby.status().as_u16(), 409);
+    assert_eq!(
+        r_standby.headers().get("x-cordon-error").and_then(|v| v.to_str().ok()),
+        Some("standby-not-promoted")
+    );
+
+    // 5. Promote child via admin API -> Epoch 2.
+    let r_prom = admin_client
+        .post(format!("http://{admin_addr}/admin/promote"))
+        .json(&serde_json::json!({"machine_id": "mch_child"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_prom.status().as_u16(), 200);
+
+    // 6. Parent retries over existing keep-alive client -> 409 stale-epoch + Connection: close!
+    let r_fenced = parent_client
+        .post(format!("http://{data_addr}/proxy/ledger/write"))
+        .header("x-cordon-test-peer", "10.64.0.2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_fenced.status().as_u16(), 409);
+    assert_eq!(
+        r_fenced.headers().get("x-cordon-error").and_then(|v| v.to_str().ok()),
+        Some("stale-epoch")
+    );
+
+    // 7. Child writes with Epoch 2 -> 200 OK!
+    let r_child_ok = child_client
+        .post(format!("http://{data_addr}/proxy/ledger/write"))
+        .header("x-cordon-test-peer", "10.64.0.3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_child_ok.status().as_u16(), 200);
+
+    {
+        let log = seen.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[1].cordon_machine.as_deref(), Some("mch_child"));
+        assert_eq!(log[1].cordon_epoch.as_deref(), Some("2"));
+    }
+
+    data_handle.abort();
+    admin_handle.abort();
+    worker_handle.abort();
+    upstream_handle.abort();
+}
+
+#[tokio::test]
+async fn proxy_integration_hung_upstream_does_not_deadlock_promote() {
+    let hung_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hung_addr = hung_listener.local_addr().unwrap();
+    let hung_handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = hung_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(|_req: Request<Incoming>| async move {
+                    // Simulate a stalled upstream that hangs for 10 seconds.
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"late"))))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let mock_worker = MockHosted::new();
+    let mut labels = HashMap::new();
+    labels.insert("cordon.workload".to_owned(), "stalled-wl".to_owned());
+    mock_worker.register(
+        "10.64.0.2",
+        Placed {
+            id: "mch_p".to_owned(),
+            name: "p".to_owned(),
+            labels: labels.clone(),
+            from: None,
+            ..Default::default()
+        },
+    );
+    mock_worker.register(
+        "10.64.0.3",
+        Placed {
+            id: "mch_c".to_owned(),
+            name: "c".to_owned(),
+            labels,
+            from: Some("pnt_1".to_owned()),
+            ..Default::default()
+        },
+    );
+    let (worker_addr, worker_handle) = mock_worker.spawn_tcp().await;
+
+    let tmp = std::env::temp_dir().join(format!("cordon-hung-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(&tmp.join("cordon.db")).unwrap();
+    let audit = AuditLogger::start(tmp.join("audit.jsonl"));
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        "hung".to_owned(),
+        RouteConfig {
+            upstream: format!("http://{hung_addr}"),
+            fenced: true,
+            secret_header: None,
+            secret_env: None,
+            secret_prefix: None,
+            require_label: None,
+        },
+    );
+    let cfg = HostConfig {
+        on_fork: OnForkPolicy::Standby,
+        promote_drain_ms: 80,
+        upstream_timeout_ms: 5000,
+        routes,
+        ..Default::default()
+    };
+
+    let ch = connect_worker(&format!("tcp://{worker_addr}")).await.unwrap();
+    let app = HostApp::new(store, cfg, HostedClient::new(ch), audit, true).unwrap();
+    let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data_addr = data_listener.local_addr().unwrap();
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+
+    let data_handle = tokio::spawn(app.clone().serve_data(data_listener));
+    let admin_handle = tokio::spawn(app.clone().serve_admin(admin_listener));
+
+    let client = reqwest::Client::new();
+    // Register parent and attest child so child is STANDBY.
+    let _ = client
+        .get(format!("http://{data_addr}/v1/whoami"))
+        .header("x-cordon-test-peer", "10.64.0.2")
+        .send()
+        .await
+        .unwrap();
+    let _ = client
+        .post(format!("http://{data_addr}/v1/attest"))
+        .header("x-cordon-test-peer", "10.64.0.3")
+        .json(&AttestRequest {
+            new_machine_id_hash: "aa".to_owned(),
+            sockets_destroyed: 0,
+            signaled_pids: vec![],
+            hook_moment: "HOOK_AFTER_START_FROM_POINT".to_owned(),
+            hygiene_ms: 1,
+            freeze_mode: "sigstop".to_owned(),
+        })
+        .send()
+        .await
+        .unwrap();
+
+    // Launch a hung Epoch-1 request from parent.
+    let stalled_req = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .post(format!("http://{data_addr}/proxy/hung/op"))
+                .header("x-cordon-test-peer", "10.64.0.2")
+                .send()
+                .await
+                .unwrap()
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    // Promote MUST complete quickly (<500 ms) despite the 10-second hung upstream!
+    let t0 = std::time::Instant::now();
+    let prom = client
+        .post(format!("http://{admin_addr}/admin/promote"))
+        .json(&serde_json::json!({"machine_id": "mch_c"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prom.status().as_u16(), 200);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(600),
+        "promote took too long: {:?}",
+        t0.elapsed()
+    );
+
+    let stalled_resp = stalled_req.await.unwrap();
+    assert_eq!(stalled_resp.status().as_u16(), 409);
+
+    data_handle.abort();
+    admin_handle.abort();
+    worker_handle.abort();
+    hung_handle.abort();
+}
