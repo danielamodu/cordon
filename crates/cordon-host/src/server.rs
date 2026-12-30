@@ -93,20 +93,16 @@ impl HostApp {
 
     fn cancel_epoch(&self, workload_id: &str, epoch: u64) {
         let key = (workload_id.to_owned(), epoch);
-        if let Some(tok) = self.epoch_tokens.write().unwrap().remove(&key) {
-            tok.cancel();
-        }
+        // Keep the cancelled token in the map so no racing request for the same stale epoch
+        // can ever mint a fresh uncanceled token!
+        let mut map = self.epoch_tokens.write().unwrap();
+        map.entry(key).or_default().cancel();
     }
 
     fn cancel_workload_all(&self, workload_id: &str) {
-        let mut map = self.epoch_tokens.write().unwrap();
-        let keys: Vec<_> = map
-            .keys()
-            .filter(|(w, _)| w == workload_id)
-            .cloned()
-            .collect();
-        for k in keys {
-            if let Some(tok) = map.remove(&k) {
+        let map = self.epoch_tokens.read().unwrap();
+        for ((w, _), tok) in map.iter() {
+            if w == workload_id {
                 tok.cancel();
             }
         }
@@ -178,6 +174,25 @@ impl HostApp {
                 Err(e) => return error_response(StatusCode::BAD_REQUEST, "invalid-json", &e.to_string(), false),
             };
             let hygiene_json = serde_json::to_string(&attest_req).unwrap_or_else(|_| "{}".to_owned());
+            // If AutoPromote policy is active, acquire the workload drain barrier & cancel prior epoch
+            // before transitioning so AutoPromote has the exact same linearizability guarantee as promote()!
+            let _auto_promote_guard = if self.config.on_fork == crate::config::OnForkPolicy::AutoPromote {
+                let wl = workload_of(&placed);
+                let old_ep = self
+                    .store
+                    .snapshot()
+                    .workloads
+                    .get(&wl)
+                    .map(|w| w.active_epoch)
+                    .unwrap_or(0);
+                if old_ep > 0 {
+                    self.cancel_epoch(&wl, old_ep);
+                }
+                let lock = self.workload_lock(&wl);
+                Some(lock.write_owned().await)
+            } else {
+                None
+            };
             match self.store.attest(&placed, &hygiene_json, self.config.on_fork) {
                 Ok(inc) => {
                     self.audit.record(AuditEvent {
@@ -340,9 +355,9 @@ impl HostApp {
             out_req = out_req.header(name, value);
         }
 
-        // Inject host-side secret header (never disclosed to guest).
-        if let (Some(hdr), Some(env_name)) = (&route.secret_header, &route.secret_env) {
-            match std::env::var(env_name) {
+        // Inject host-side secret header (never disclosed to guest); fail closed if half-configured.
+        match (&route.secret_header, &route.secret_env) {
+            (Some(hdr), Some(env_name)) => match std::env::var(env_name) {
                 Ok(secret) => {
                     let prefix = route.secret_prefix.as_deref().unwrap_or("");
                     out_req = out_req.header(hdr, format!("{prefix}{secret}"));
@@ -355,6 +370,15 @@ impl HostApp {
                         false,
                     );
                 }
+            },
+            (None, None) => {}
+            _ => {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "misconfigured-host-secret",
+                    "route must specify both secret_header and secret_env or neither",
+                    false,
+                );
             }
         }
 
@@ -394,7 +418,20 @@ impl HostApp {
             Ok(resp) => {
                 let status = resp.status();
                 let resp_headers = resp.headers().clone();
-                let bytes = match resp.bytes().await {
+                // Guard body streaming under the same CancellationToken so a slow-trickling
+                // upstream body cannot hold the workload RwLock read guard past promote()/revoke()!
+                let bytes_res = tokio::select! {
+                    _ = cancel_tok.cancelled() => {
+                        return error_response(
+                            StatusCode::CONFLICT,
+                            "epoch-cancelled",
+                            "in-flight response body cancelled due to promotion or revocation",
+                            true,
+                        );
+                    }
+                    b = resp.bytes() => b,
+                };
+                let bytes = match bytes_res {
                     Ok(b) if b.len() <= self.config.max_body_bytes => b,
                     Ok(_) => {
                         return error_response(StatusCode::BAD_GATEWAY, "upstream-too-large", "upstream response exceeded limit", false);
@@ -419,8 +456,18 @@ impl HostApp {
                 let mut builder = Response::builder().status(status);
                 for (name, val) in &resp_headers {
                     let lower = name.as_str().to_ascii_lowercase();
-                    if lower == "transfer-encoding" || lower == "connection" || lower == "content-length" {
+                    if lower == "transfer-encoding"
+                        || lower == "connection"
+                        || lower == "content-length"
+                        || lower == "authorization"
+                        || lower == "proxy-authorization"
+                    {
                         continue;
+                    }
+                    if let Some(secret_hdr) = &route.secret_header {
+                        if lower == secret_hdr.to_ascii_lowercase() {
+                            continue;
+                        }
                     }
                     builder = builder.header(name, val);
                 }
@@ -625,18 +672,22 @@ impl HostApp {
                     return error_response(StatusCode::NOT_FOUND, "not-found", "machine_id not found", false);
                 }
             } else if let Some(pid) = parsed.point_id {
-                // Cancel all active tokens across workloads that could be affected, then commit revocation.
+                // Cancel all active tokens AND acquire workload write locks (sorted to prevent deadlock)
+                // so revoke_point enforces the exact same drain barrier as promote()/revoke_machine()!
                 let snap = self.store.snapshot();
-                let affected_wls: Vec<String> = snap
-                    .workloads
-                    .keys()
-                    .cloned()
-                    .collect();
+                let mut affected_wls: Vec<String> = snap.workloads.keys().cloned().collect();
+                affected_wls.sort();
                 for wl in &affected_wls {
                     self.cancel_workload_all(wl);
                 }
+                let locks: Vec<_> = affected_wls.iter().map(|wl| self.workload_lock(wl)).collect();
+                let mut guards = Vec::with_capacity(locks.len());
+                for l in &locks {
+                    guards.push(l.write().await);
+                }
                 match self.store.revoke_point(&pid) {
                     Ok(res) => {
+                        drop(guards);
                         self.audit.flush().await;
                         return json_response(StatusCode::OK, &res, false);
                     }

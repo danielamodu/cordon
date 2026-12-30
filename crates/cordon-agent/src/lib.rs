@@ -145,10 +145,18 @@ impl Guest for CordonGuestService {
                             if let Ok(resp) = req.send().await {
                                 if resp.status().is_success() {
                                     if let Ok(who) = resp.json::<WhoAmIResponse>().await {
+                                        // Recheck cancellation AFTER async whoami awaits so a concurrent
+                                        // Configure(child) or AFTER_START_FROM_POINT can never race a thaw!
+                                        if cancel.is_cancelled() {
+                                            return;
+                                        }
                                         if who.machine_id == pre_capture_id {
                                             // Confirmed we are the parent resuming after capture -> thaw!
                                             let mode = {
                                                 let mut st = state_arc.lock().unwrap();
+                                                if cancel.is_cancelled() {
+                                                    return;
+                                                }
                                                 st.frozen = false;
                                                 st.freeze_mode.clone()
                                             };
