@@ -26,15 +26,24 @@ sudo apt-get update -y
 sudo apt-get install -y build-essential musl-tools pkg-config curl jq docker.io
 sudo usermod -aG docker "$USER" || true
 
+ARCH=$(uname -m)
+if [ "$ARCH" = "x86_64" ]; then
+  RUST_TARGET="x86_64-unknown-linux-musl"
+  CRANE_ARCH="x86_64"
+else
+  RUST_TARGET="aarch64-unknown-linux-musl"
+  CRANE_ARCH="arm64"
+fi
+
 if ! command -v cargo >/dev/null 2>&1; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
   source "$HOME/.cargo/env"
 fi
-rustup target add aarch64-unknown-linux-musl
+rustup target add "${RUST_TARGET}"
 
 if ! command -v crane >/dev/null 2>&1; then
   CRANE_VER="v0.20.2"
-  curl -fsSL "https://github.com/google/go-containerregistry/releases/download/${CRANE_VER}/go-containerregistry_Linux_arm64.tar.gz" \
+  curl -fsSL "https://github.com/google/go-containerregistry/releases/download/${CRANE_VER}/go-containerregistry_Linux_${CRANE_ARCH}.tar.gz" \
     | sudo tar -xz -C /usr/local/bin crane
 fi
 

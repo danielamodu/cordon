@@ -3,7 +3,8 @@
 set -euo pipefail
 
 REGISTRY="${1:?Usage: $0 <PRIVATE_ENI_IP:5000>}"
-TARGET="aarch64-unknown-linux-musl"
+ARCH=$(uname -m)
+TARGET="${ARCH}-unknown-linux-musl"
 
 echo "[1/4] Compiling static musl binaries for ${TARGET}..."
 cargo build --release --target "${TARGET}" \
