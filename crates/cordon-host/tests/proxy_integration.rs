@@ -116,6 +116,7 @@ async fn proxy_integration_enforces_quarantine_standby_fencing_and_secret_inject
             ..Default::default()
         },
     );
+    mock_worker.set_inspect("mch_child", "a1b2c3d4e5f60718293a4b5c6d7e8f90");
     let (worker_addr, worker_handle) = mock_worker.spawn_tcp().await;
 
     let tmp = std::env::temp_dir().join(format!("cordon-proxy-int-{}", uuid::Uuid::new_v4()));
@@ -203,12 +204,45 @@ async fn proxy_integration_enforces_quarantine_standby_fencing_and_secret_inject
     assert_eq!(who.machine_id, "mch_child");
     assert_eq!(who.state, "QUARANTINED");
 
-    // 4. Child attests -> moves to STANDBY (still rejected 409 on fenced write until promoted!).
-    let r_att = child_client
+    // 4a. Spoofed attestations MUST be rejected (non-32-hex -> 400, mismatched Hosted/Call -> 403)!
+    let r_bad_fmt = child_client
         .post(format!("http://{data_addr}/v1/attest"))
         .header("x-cordon-test-peer", "10.64.0.3")
         .json(&AttestRequest {
             new_machine_id_hash: "deadbeef".to_owned(),
+            sockets_destroyed: 0,
+            signaled_pids: vec![],
+            hook_moment: "HOOK_AFTER_START_FROM_POINT".to_owned(),
+            hygiene_ms: 1,
+            freeze_mode: "cgroup2".to_owned(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_fmt.status().as_u16(), 400);
+
+    let r_spoof = child_client
+        .post(format!("http://{data_addr}/v1/attest"))
+        .header("x-cordon-test-peer", "10.64.0.3")
+        .json(&AttestRequest {
+            new_machine_id_hash: "ffffffffffffffffffffffffffffffff".to_owned(),
+            sockets_destroyed: 0,
+            signaled_pids: vec![],
+            hook_moment: "HOOK_AFTER_START_FROM_POINT".to_owned(),
+            hygiene_ms: 1,
+            freeze_mode: "cgroup2".to_owned(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_spoof.status().as_u16(), 403);
+
+    // 4b. Genuine attestation verified via Hosted/Call Inspect -> moves to STANDBY (still 409 on fenced write until promoted!).
+    let r_att = child_client
+        .post(format!("http://{data_addr}/v1/attest"))
+        .header("x-cordon-test-peer", "10.64.0.3")
+        .json(&AttestRequest {
+            new_machine_id_hash: "a1b2c3d4e5f60718293a4b5c6d7e8f90".to_owned(),
             sockets_destroyed: 2,
             signaled_pids: vec![42],
             hook_moment: "HOOK_AFTER_START_FROM_POINT".to_owned(),
@@ -321,6 +355,7 @@ async fn proxy_integration_hung_upstream_does_not_deadlock_promote() {
             ..Default::default()
         },
     );
+    mock_worker.set_inspect("mch_c", "11223344556677889900aabbccddeeff");
     let (worker_addr, worker_handle) = mock_worker.spawn_tcp().await;
 
     let tmp = std::env::temp_dir().join(format!("cordon-hung-{}", uuid::Uuid::new_v4()));
@@ -369,7 +404,7 @@ async fn proxy_integration_hung_upstream_does_not_deadlock_promote() {
         .post(format!("http://{data_addr}/v1/attest"))
         .header("x-cordon-test-peer", "10.64.0.3")
         .json(&AttestRequest {
-            new_machine_id_hash: "aa".to_owned(),
+            new_machine_id_hash: "11223344556677889900aabbccddeeff".to_owned(),
             sockets_destroyed: 0,
             signaled_pids: vec![],
             hook_moment: "HOOK_AFTER_START_FROM_POINT".to_owned(),

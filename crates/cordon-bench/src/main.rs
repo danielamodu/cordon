@@ -129,6 +129,7 @@ async fn run_local_fence(total_requests: usize) -> Result<()> {
             ..Default::default()
         },
     );
+    mock.set_inspect("mch_child", "cafebabe0123456789abcdef01234567");
     mock.register(
         "10.64.0.4",
         Placed {
@@ -205,7 +206,7 @@ async fn run_local_fence(total_requests: usize) -> Result<()> {
         .post(format!("{data_base}/v1/attest"))
         .header("x-cordon-test-peer", "10.64.0.3")
         .json(&AttestRequest {
-            new_machine_id_hash: "cafe1234".to_owned(),
+            new_machine_id_hash: "cafebabe0123456789abcdef01234567".to_owned(),
             sockets_destroyed: 1,
             signaled_pids: vec![10],
             hook_moment: "HOOK_AFTER_START_FROM_POINT".to_owned(),
