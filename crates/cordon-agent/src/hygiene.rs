@@ -147,10 +147,23 @@ pub mod linux_ops {
         let pids = discover_workload_pids();
         if let Some(freeze_file) = ensure_cgroup2_workload() {
             let procs_file = format!("{CGROUP_WORKLOAD}/cgroup.procs");
+            let events_file = format!("{CGROUP_WORKLOAD}/cgroup.events");
             for pid in &pids {
                 let _ = fs::write(&procs_file, format!("{pid}\n"));
             }
             if fs::write(&freeze_file, b"1\n").is_ok() {
+                // Verify `frozen 1` in cgroup.events and sweep any mid-window spawned PIDs (bounded 100ms).
+                for _ in 0..50 {
+                    for pid in discover_workload_pids() {
+                        let _ = fs::write(&procs_file, format!("{pid}\n"));
+                    }
+                    if let Ok(ev) = fs::read_to_string(&events_file) {
+                        if ev.lines().any(|l| l.trim() == "frozen 1") {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
                 return "cgroup2".to_owned();
             }
         }

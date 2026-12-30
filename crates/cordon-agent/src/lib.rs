@@ -24,6 +24,7 @@ struct AgentState {
     frozen: bool,
     freeze_mode: String,
     hygiene_runs: u64,
+    hook_generation: u64,
     last_hook: String,
     last_machine_id_hash: String,
     /// Cancellation token for the parent-only post-capture watchdog.
@@ -106,6 +107,7 @@ impl Guest for CordonGuestService {
             Hook::BeforeCapture => {
                 let (pre_capture_id, cfg, test_peer) = {
                     let mut st = self.state.lock().unwrap();
+                    st.hook_generation += 1;
                     st.last_hook = moment_name.clone();
                     if let Some(old) = st.watchdog_cancel.take() {
                         old.cancel();
@@ -188,8 +190,9 @@ impl Guest for CordonGuestService {
 
             Hook::AfterStartFromPoint | Hook::AfterWake => {
                 // Cancel any cloned parent watchdog immediately and ensure workload stays frozen.
-                let (cfg, freeze_mode, test_peer) = {
+                let (cfg, freeze_mode, test_peer, my_gen) = {
                     let mut st = self.state.lock().unwrap();
+                    st.hook_generation += 1;
                     st.last_hook = moment_name.clone();
                     if let Some(old) = st.watchdog_cancel.take() {
                         old.cancel();
@@ -198,7 +201,12 @@ impl Guest for CordonGuestService {
                         st.freeze_mode = linux_ops::freeze_workloads();
                         st.frozen = true;
                     }
-                    (st.config.clone(), st.freeze_mode.clone(), st.test_peer_ip.clone())
+                    (
+                        st.config.clone(),
+                        st.freeze_mode.clone(),
+                        st.test_peer_ip.clone(),
+                        st.hook_generation,
+                    )
                 };
 
                 // D10: Spawn a DETACHED task so even if virtax-init cancels the gRPC Hook after 5s,
@@ -209,11 +217,15 @@ impl Guest for CordonGuestService {
 
                 tokio::spawn(async move {
                     let t0 = Instant::now();
-                    let new_id = regenerate_machine_id(&cfg.machine_id_path)
-                        .unwrap_or_else(|e| {
-                            warn!(error = %e, "machine-id regeneration failed");
-                            "regen-error".to_owned()
-                        });
+                    // Fail-closed: if /etc/machine-id cannot be regenerated, do NOT attest or thaw!
+                    let new_id = match regenerate_machine_id(&cfg.machine_id_path) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            warn!(error = %e, "machine-id regeneration failed; keeping workload frozen (fail-closed)");
+                            let _ = done_tx.send(false);
+                            return;
+                        }
+                    };
                     let sockets_destroyed = linux_ops::destroy_stale_tcp_sockets();
                     let signaled_pids = linux_ops::signal_workloads(cfg.reseed_signal);
                     let hygiene_ms = t0.elapsed().as_millis() as u64;
@@ -247,13 +259,20 @@ impl Guest for CordonGuestService {
                         }
                         match req.send().await {
                             Ok(resp) if resp.status().is_success() => {
-                                {
+                                let should_thaw = {
                                     let mut st = state_arc.lock().unwrap();
-                                    st.hygiene_runs += 1;
-                                    st.frozen = false;
+                                    if st.hook_generation != my_gen {
+                                        false
+                                    } else {
+                                        st.hygiene_runs += 1;
+                                        st.frozen = false;
+                                        true
+                                    }
+                                };
+                                if should_thaw {
+                                    linux_ops::thaw_workloads(&freeze_mode);
                                 }
-                                linux_ops::thaw_workloads(&freeze_mode);
-                                let _ = done_tx.send(true);
+                                let _ = done_tx.send(should_thaw);
                                 return;
                             }
                             Ok(resp) if resp.status().as_u16() == 403 => {
