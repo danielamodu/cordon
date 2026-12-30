@@ -16,8 +16,4 @@ if [ "$MODE" = "--local" ]; then
 fi
 
 echo "=== Live Virtax Cluster Verification (--verify) ==="
-echo "Checking vx node list, host_services, and guest_services..."
-vx node list
-vx host-service list
-vx guest-service list
-echo "Live cluster verification harness hooks into Burst 1 & Burst 2 (T4.2 / T5.1)."
+exec "$(dirname "$0")/live-video-demo.sh"

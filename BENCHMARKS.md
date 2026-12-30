@@ -1,6 +1,6 @@
 # Cordon — Verified Live Benchmarks & Empirical Proofs (`BENCHMARKS.md`)
 
-All measurements below were captured live on **Virtax `0.1.28`** running on a single-node **AWS `m7i-flex.large`** (`2` Intel x86-64 vCPUs, `8 GiB` RAM, `NestedVirtualization=enabled`, `/dev/kvm`, Ubuntu 26.04 LTS kernel `7.0.0-1021-aws`, `virtax_host.ko` ABI 2, Intel APICv active, `64 GiB` GP3 EBS) on **2026-12-30 UTC**. Zero numbers are extrapolated or simulated except where explicitly labeled `(local mock-worker harness)`.
+All measurements below were captured live on **Virtax `0.1.28`** running on a single-node **AWS `m7i-flex.large`** (`2` Intel x86-64 vCPUs, `8 GiB` RAM, `NestedVirtualization=enabled`, `/dev/kvm`, Ubuntu 26.04 LTS kernel `7.0.0-1021-aws`, `virtax_host.ko` ABI 2, Intel APICv active, `64 GiB` GP3 EBS) on **2026-12-30 UTC**. Raw command outputs are committed in [`evidence/`](evidence/). Zero numbers are extrapolated or simulated except where explicitly labeled `(local mock-worker harness)`.
 
 ---
 

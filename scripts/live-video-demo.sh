@@ -3,8 +3,9 @@
 # Run while screen-recording a clean terminal (1080p, ~2 min runtime).
 set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-export VIRTAX_API="172.31.23.68"
-export VIRTAX_API_KEY="$(cat "$HOME/virtax-one/.virtax-state/api-key")"
+export VIRTAX_API="${VIRTAX_API:-$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')}"
+export VIRTAX_API_KEY="${VIRTAX_API_KEY:-$(cat "$HOME/virtax-one/.virtax-state/api-key")}"
+PUBLIC_IP="${PUBLIC_IP:-$(curl -fsS --max-time 2 https://checkip.amazonaws.com 2>/dev/null || echo "$VIRTAX_API")}"
 
 BOLD='\033[1m'
 RED='\033[1;31m'
@@ -85,7 +86,7 @@ echo -e "${GREEN}Parent ($M_CORD) Epoch 1 write via host proxy 169.254.169.250 (
 vx machine exec "$M_CORD" -- curl -sS -X POST http://169.254.169.250/proxy/ledger/write -d '{"tx":"parent-epoch-1"}' | jq .
 
 echo -e "${YELLOW}Direct egress bypass attempt (--egress eth0=none -> public ledger port):${RESET}"
-vx machine exec "$M_CORD" -- curl -fsS --max-time 2 "http://13.62.230.49:${PORT_NUM}/healthz" && echo "BYPASS!" || echo -e "${GREEN}BLOCKED (0/1 direct bypasses — eBPF egress enforced)${RESET}"
+vx machine exec "$M_CORD" -- curl -fsS --max-time 2 "http://${PUBLIC_IP}:${PORT_NUM}/healthz" && echo "BYPASS!" || echo -e "${GREEN}BLOCKED (0/1 direct bypasses — eBPF egress enforced)${RESET}"
 
 P_CORD=$(vx machine capture "$M_CORD" --name demo-cordon-pnt --json | jq -r .id)
 vx point wait "$P_CORD" >/dev/null

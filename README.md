@@ -8,16 +8,16 @@ Cordon is a native Rust **host service + guest service** runtime layer for [Virt
 
 ## Live Proof Summary (Measured on Virtax `0.1.28`)
 
-Every figure below was captured live on a real Virtax `0.1.28` cluster (`m7i-flex.large`, Linux `7.0.0-1021-aws`, `/dev/kvm`) — see [BENCHMARKS.md](BENCHMARKS.md) for raw logs and commands.
+Every figure below was captured live on a real Virtax `0.1.28` cluster (`m7i-flex.large`, Linux `7.0.0-1021-aws`, `/dev/kvm`) — see [BENCHMARKS.md](BENCHMARKS.md) and the committed raw logs in [`evidence/`](evidence/).
 
 | Invariant | Naive Virtax Fork | With Cordon |
 | :--- | :--- | :--- |
 | **ECDSA Signing (`ChaCha12` userspace CSPRNG)** | **Private key `d` stolen live in <1 s** (`nonce_reused: true`, `pubkey_verified: true`) | **`0/10` nonce collisions**, key recovery fails |
 | **Node.js `v20.15.1` `crypto.randomBytes()` & `randomUUID()`** | **100% bit-for-bit identical across forks** (`pid: 1` never changes) | Detected & remediated via post-fork hygiene hook |
-| **Split-Brain Write Authority (1,000 concurrent requests)** | Both parent & child write concurrently | **`0` stale writes accepted** (`409 stale-epoch` + `Connection: close`, survives `SIGKILL`) |
+| **Split-Brain Write Authority** | Both parent & child write concurrently | Live Virtax: standby `409`, post-promote parent `409` (survives `SIGKILL`); **1,000-req local mock harness: `0` stale writes accepted** |
 | **Direct Upstream Egress Bypass** | `5/5` direct connections succeed (`eth0=all`) | **`0/5` direct bypasses** (`eth0=none`), `100%` routed via `169.254.169.250` |
 | **Upstream Secret in Guest RAM / Environ** | Exposed (`1` hit in guest env) | **`0` hits in guest environ, `0` hits in guest RAM** |
-| **Post-Fork Zombie Keep-Alive Socket** | **`3,006.18 ms`** (`TimeoutError`) | **`1.67 ms`** (**1,800× faster** via `SIGHUP` pool reset) |
+| **Post-Fork Zombie Keep-Alive Socket (cooperative `SIGHUP` client)** | **`3,006.18 ms`** (`TimeoutError`) | **`1.67 ms`** (`SIGHUP` pool reset on `HOOK_AFTER_START_FROM_POINT`) |
 | **Proxy Overhead (`WhoIs` + `AuthSnapshot` + Secret Inject)** | `0.43 ms` p50 direct | **`1.17 ms` p50** (+`0.74 ms` overhead, `502.6 req/s`) |
 | **Guest Hygiene Latency (`cgroup2` freeze → attest → thaw)** | — | **`6–18 ms`** |
 

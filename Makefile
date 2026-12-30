@@ -1,4 +1,4 @@
-.PHONY: build test clippy demo-local push-images
+.PHONY: build test clippy demo demo-local push-images
 
 build:
 	cargo build --workspace
@@ -7,7 +7,9 @@ test:
 	cargo test --workspace
 
 clippy:
-	cargo clippy --workspace --all-targets
+	cargo clippy --workspace --all-targets -- -D warnings
+
+demo: demo-local
 
 demo-local:
 	cargo test -p cordon-bench ecdsa_recovery -- --nocapture
