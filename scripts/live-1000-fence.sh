@@ -36,10 +36,14 @@ push_scratch_v2 "cordon-host" "${BIN_DIR}/cordon-host"
 push_scratch_v2 "cordon-agent" "${BIN_DIR}/cordon-agent"
 
 echo "=== [2/4] Reconciling Virtax cluster to cordon-host:2 & cordon-agent:2 ==="
-for m in $(vx machine list --json | jq -r '.machines[]? // .[] | .id' 2>/dev/null || true); do
-  vx machine stop "$m" >/dev/null 2>&1 || true
+for m in $(vx machine list --json | jq -r '.machines[]? | .id' 2>/dev/null || true); do
+  vx machine stop "$m" --force >/dev/null 2>&1 || vx machine stop "$m" >/dev/null 2>&1 || true
 done
-sleep 3
+for _ in $(seq 1 20); do
+  RUNNING=$(vx machine list --json | jq '[.machines[]? | select(.phase == "running")] | length')
+  [ "$RUNNING" = "0" ] && break
+  sleep 0.5
+done
 cd "$HOME/virtax-one"
 sed -i -e "s|cordon-host:[0-9]\+|cordon-host:2|g" -e "s|cordon-agent:[0-9]\+|cordon-agent:2|g" cluster.toml
 ./virtax-install up cluster.toml >/dev/null
