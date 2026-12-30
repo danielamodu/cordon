@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+Cargo.lock.bak
+.virtax-state/
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+*.pem
+*.key
+*.env
+.env*
+artifacts/
