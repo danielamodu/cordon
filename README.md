@@ -216,6 +216,7 @@ PRIVATE_IP=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") pr
 - **Single-worker authority:** `cordon-host` persists fencing state in local `$VIRTAX_DATA` SQLite WAL (designed for single-worker clusters). Multi-worker deployment requires replicating `workloads` / `revoked_points` via Raft or a shared store.
 - **HTTP/TLS proxy in v1:** Cordon proxies HTTP/1.1 with host-originated `rustls` TLS; wire-protocol database auth proxying (e.g. Postgres SCRAM-SHA-256) is intentionally out of scope for v1.
 - **Cooperative PRNG/pool reset:** Virtax's stock guest kernel omits `CONFIG_INET_DIAG_DESTROY` (`ss -K` returns `EINVAL`), and userspace DRBGs cannot be mutated safely out-of-band without runtime cooperation. Workloads must handle `SIGHUP` (standard reload convention) or run under a supervisor recycled on `SIGHUP`.
+- **Downstream fencing boundary:** Cordon's `RwLock` + `CancellationToken` guarantees no stale request is forwarded *after* promotion and aborts in-flight proxy I/O. End-to-end linearizability against writes already received by an upstream service before cancellation requires the upstream service itself to validate monotonic `X-Cordon-Epoch` (as `upstream-ledger` does).
 - **Secret non-possession scope:** Upstream credentials are never delivered to guest workloads and scan at `0` hits in guest `/proc/<pid>/{environ,mem}`, assuming the application does not receive credentials through another out-of-band channel.
 
 <br />
