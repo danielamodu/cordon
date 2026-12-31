@@ -995,3 +995,506 @@ async fn adversarial_crash_recovery_blocks_writes_until_pending_fence_recovered(
     w_h.abort();
     up_handle.abort();
 }
+
+#[tokio::test]
+async fn adversarial_config_drift_never_clears_outbox_and_explicit_retirement_works() {
+    let (up_a_addr, up_a, up_a_h) = ControllableUpstream::spawn().await;
+    let (up_b_addr, up_b, up_b_h) = ControllableUpstream::spawn().await;
+    let (up_c_addr, _up_c, up_c_h) = ControllableUpstream::spawn().await;
+
+    let route_for = |addr: std::net::SocketAddr, with_fence: bool| RouteConfig {
+        upstream: format!("http://{addr}"),
+        fenced: true,
+        secret_header: None,
+        secret_env: None,
+        secret_prefix: None,
+        require_label: None,
+        fence_url: if with_fence {
+            Some(format!("http://{addr}/fence"))
+        } else {
+            None
+        },
+    };
+
+    let make_cfg = |routes: HashMap<String, RouteConfig>| HostConfig {
+        require_attest: false,
+        verify_guest_call: false,
+        upstream_timeout_ms: 500,
+        routes,
+        ..Default::default()
+    };
+
+    let mock = MockHosted::new();
+    mock.register("10.74.0.2", make_placed("mch_dr_p", "wl-drift", None));
+    mock.register(
+        "10.74.0.3",
+        make_placed("mch_dr_c1", "wl-drift", Some("pnt_dr_1")),
+    );
+    mock.register(
+        "10.74.0.4",
+        make_placed("mch_dr_c2", "wl-drift", Some("pnt_dr_2")),
+    );
+    let (w_addr, w_h) = mock.spawn_tcp().await;
+    let tmp = std::env::temp_dir().join(format!("cordon-drift-{}", uuid::Uuid::new_v4()));
+    let db_path = tmp.join("cordon.db");
+    let audit_path = tmp.join("audit.jsonl");
+
+    let original_routes = || {
+        HashMap::from([
+            ("ledger_a".to_owned(), route_for(up_a_addr, true)),
+            ("ledger_b".to_owned(), route_for(up_b_addr, true)),
+        ])
+    };
+
+    // 1. Promote c1 while ledger_b returns 500 -> both ledger_a & ledger_b recorded in outbox!
+    {
+        let ch = connect_worker(&format!("tcp://{w_addr}")).await.unwrap();
+        let app = HostApp::new(
+            Store::open(&db_path).unwrap(),
+            make_cfg(original_routes()),
+            HostedClient::new(ch),
+            AuditLogger::start(audit_path.clone()),
+            true,
+        )
+        .unwrap();
+        let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let d_addr = dl.local_addr().unwrap();
+        let al = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_addr = al.local_addr().unwrap();
+        let dh = tokio::spawn(app.clone().serve_data(dl));
+        let ah = tokio::spawn(app.clone().serve_admin(al));
+        let client = reqwest::Client::new();
+
+        let _ = client
+            .get(format!("http://{d_addr}/v1/whoami"))
+            .header("x-cordon-test-peer", "10.74.0.2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .post(format!("http://{d_addr}/v1/attest"))
+                .header("x-cordon-test-peer", "10.74.0.3")
+                .json(&attest_payload("77777777777777777777777777777777"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+
+        up_b.fence_status.store(500, Ordering::SeqCst);
+        let prom = client
+            .post(format!("http://{a_addr}/admin/promote"))
+            .json(&serde_json::json!({"machine_id": "mch_dr_c1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(prom.status().as_u16(), 502);
+        dh.abort();
+        ah.abort();
+    }
+
+    // Make up_b healthy now so any failure below is strictly due to config drift!
+    up_b.fence_status.store(200, Ordering::SeqCst);
+
+    // 2a. Restart with ALL fence URLs removed -> MUST fail closed, NOT clear outbox!
+    {
+        let ch = connect_worker(&format!("tcp://{w_addr}")).await.unwrap();
+        let no_fence_routes = HashMap::from([
+            ("ledger_a".to_owned(), route_for(up_a_addr, false)),
+            ("ledger_b".to_owned(), route_for(up_b_addr, false)),
+        ]);
+        let app = HostApp::new(
+            Store::open(&db_path).unwrap(),
+            make_cfg(no_fence_routes),
+            HostedClient::new(ch),
+            AuditLogger::start(audit_path.clone()),
+            true,
+        )
+        .unwrap();
+        let err = app.recover_pending_fences().await.unwrap_err();
+        assert!(err.iter().any(|e| e.contains("config drift")));
+        assert_eq!(app.store.pending_downstream_fences().len(), 1);
+    }
+
+    // 2b. Restart with ONE of the two required URLs (ledger_b) removed -> MUST fail closed!
+    {
+        let ch = connect_worker(&format!("tcp://{w_addr}")).await.unwrap();
+        let missing_b = HashMap::from([("ledger_a".to_owned(), route_for(up_a_addr, true))]);
+        let app = HostApp::new(
+            Store::open(&db_path).unwrap(),
+            make_cfg(missing_b),
+            HostedClient::new(ch),
+            AuditLogger::start(audit_path.clone()),
+            true,
+        )
+        .unwrap();
+        let err = app.recover_pending_fences().await.unwrap_err();
+        assert!(err
+            .iter()
+            .any(|e| e.contains("ledger_b") && e.contains("missing")));
+        assert_eq!(app.store.pending_downstream_fences().len(), 1);
+    }
+
+    // 2c. Restart with ledger_b's URL CHANGED to up_c_addr -> MUST fail closed!
+    {
+        let ch = connect_worker(&format!("tcp://{w_addr}")).await.unwrap();
+        let changed_b = HashMap::from([
+            ("ledger_a".to_owned(), route_for(up_a_addr, true)),
+            ("ledger_b".to_owned(), route_for(up_c_addr, true)),
+        ]);
+        let app = HostApp::new(
+            Store::open(&db_path).unwrap(),
+            make_cfg(changed_b),
+            HostedClient::new(ch),
+            AuditLogger::start(audit_path.clone()),
+            true,
+        )
+        .unwrap();
+        let err = app.recover_pending_fences().await.unwrap_err();
+        assert!(err
+            .iter()
+            .any(|e| e.contains("ledger_b") && e.contains("changed")));
+        assert_eq!(app.store.pending_downstream_fences().len(), 1);
+    }
+
+    // 2d. Restart with additional endpoint ledger_c added while original ledger_b is missing -> MUST fail closed!
+    {
+        let ch = connect_worker(&format!("tcp://{w_addr}")).await.unwrap();
+        let sub_c = HashMap::from([
+            ("ledger_a".to_owned(), route_for(up_a_addr, true)),
+            ("ledger_c".to_owned(), route_for(up_c_addr, true)),
+        ]);
+        let app = HostApp::new(
+            Store::open(&db_path).unwrap(),
+            make_cfg(sub_c),
+            HostedClient::new(ch),
+            AuditLogger::start(audit_path.clone()),
+            true,
+        )
+        .unwrap();
+        let err = app.recover_pending_fences().await.unwrap_err();
+        assert!(err
+            .iter()
+            .any(|e| e.contains("ledger_b") && e.contains("missing")));
+        assert_eq!(app.store.pending_downstream_fences().len(), 1);
+    }
+
+    // 3. Restore original configuration -> recovery succeeds and unblocks Epoch-2 writes!
+    {
+        let ch = connect_worker(&format!("tcp://{w_addr}")).await.unwrap();
+        let app = HostApp::new(
+            Store::open(&db_path).unwrap(),
+            make_cfg(original_routes()),
+            HostedClient::new(ch),
+            AuditLogger::start(audit_path.clone()),
+            true,
+        )
+        .unwrap();
+        let rec = app.recover_pending_fences().await.unwrap();
+        assert_eq!(rec, vec![("wl-drift".to_owned(), 2)]);
+        assert!(app.store.pending_downstream_fences().is_empty());
+        assert_eq!(
+            *up_a.highest_epoch.lock().unwrap().get("wl-drift").unwrap(),
+            2
+        );
+        assert_eq!(
+            *up_b.highest_epoch.lock().unwrap().get("wl-drift").unwrap(),
+            2
+        );
+
+        // Now trigger Epoch 3 while ledger_b is down again, to test explicit retirement!
+        let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let d_addr = dl.local_addr().unwrap();
+        let al = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_addr = al.local_addr().unwrap();
+        let dh = tokio::spawn(app.clone().serve_data(dl));
+        let ah = tokio::spawn(app.clone().serve_admin(al));
+        let client = reqwest::Client::new();
+
+        assert_eq!(
+            client
+                .post(format!("http://{d_addr}/v1/attest"))
+                .header("x-cordon-test-peer", "10.74.0.4")
+                .json(&attest_payload("88888888888888888888888888888888"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+        up_b.fence_status.store(500, Ordering::SeqCst);
+        assert_eq!(
+            client
+                .post(format!("http://{a_addr}/admin/promote"))
+                .json(&serde_json::json!({"machine_id": "mch_dr_c2"}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            502
+        );
+        dh.abort();
+        ah.abort();
+    }
+
+    // 4. Explicit auditable retirement of decommissioned ledger_b via POST /admin/fence-retire!
+    {
+        let ch = connect_worker(&format!("tcp://{w_addr}")).await.unwrap();
+        let only_a = HashMap::from([("ledger_a".to_owned(), route_for(up_a_addr, true))]);
+        let app = HostApp::new(
+            Store::open(&db_path).unwrap(),
+            make_cfg(only_a),
+            HostedClient::new(ch),
+            AuditLogger::start(audit_path.clone()),
+            true,
+        )
+        .unwrap();
+        let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let d_addr = dl.local_addr().unwrap();
+        let al = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_addr = al.local_addr().unwrap();
+        let dh = tokio::spawn(app.clone().serve_data(dl));
+        let ah = tokio::spawn(app.clone().serve_admin(al));
+        let client = reqwest::Client::new();
+
+        // Still blocked before explicit retirement.
+        assert_eq!(
+            client
+                .post(format!("http://{d_addr}/proxy/ledger_a/write"))
+                .header("x-cordon-test-peer", "10.74.0.4")
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            503
+        );
+
+        // Explicitly retire ledger_b with audit reason.
+        let ret = client
+            .post(format!("http://{a_addr}/admin/fence-retire"))
+            .json(&serde_json::json!({
+                "workload_id": "wl-drift",
+                "route_name": "ledger_b",
+                "fence_url": format!("http://{up_b_addr}/fence"),
+                "reason": "decommissioned ledger_b cluster"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ret.status().as_u16(), 200);
+
+        // Now fence-sync acknowledges ledger_a (Epoch 3) and unblocks writes!
+        let sync = client
+            .post(format!("http://{a_addr}/admin/fence-sync"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync.status().as_u16(), 200);
+        assert_eq!(
+            client
+                .post(format!("http://{d_addr}/proxy/ledger_a/write"))
+                .header("x-cordon-test-peer", "10.74.0.4")
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+
+        // Confirm retirement was durably recorded in audit.jsonl.
+        let audit_log = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(audit_log.contains("FENCE_TARGET_RETIRED:decommissioned ledger_b cluster"));
+
+        dh.abort();
+        ah.abort();
+    }
+
+    w_h.abort();
+    up_a_h.abort();
+    up_b_h.abort();
+    up_c_h.abort();
+}
+
+#[tokio::test]
+async fn adversarial_strict_fence_response_contract_rejects_malformed_or_incomplete_acks() {
+    // Mode: 0 = 200 non-JSON "ok", 1 = 200 empty body, 2 = 200 incomplete JSON {"ok":true},
+    //       3 = 200 wrong epoch, 4 = 204 No Content empty body (valid!).
+    let mode = Arc::new(AtomicU16::new(0));
+    let mode_srv = Arc::clone(&mode);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fence_addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let m = Arc::clone(&mode_srv);
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |_req: Request<Incoming>| {
+                    let cur = m.load(Ordering::SeqCst);
+                    async move {
+                        let resp = match cur {
+                            0 => Response::builder()
+                                .status(200)
+                                .body(Full::new(Bytes::from_static(b"not-json-at-all")))
+                                .unwrap(),
+                            1 => Response::builder()
+                                .status(200)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                            2 => Response::builder()
+                                .status(200)
+                                .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                                .unwrap(),
+                            3 => Response::builder()
+                                .status(200)
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"workload":"wl-ack","highest_epoch":1}"#,
+                                )))
+                                .unwrap(),
+                            _ => Response::builder()
+                                .status(204)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        };
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        "ledger".to_owned(),
+        RouteConfig {
+            upstream: format!("http://{fence_addr}"),
+            fenced: true,
+            secret_header: None,
+            secret_env: None,
+            secret_prefix: None,
+            require_label: None,
+            fence_url: Some(format!("http://{fence_addr}/fence")),
+        },
+    );
+    let cfg = HostConfig {
+        require_attest: false,
+        verify_guest_call: false,
+        upstream_timeout_ms: 500,
+        routes,
+        ..Default::default()
+    };
+
+    let mock = MockHosted::new();
+    mock.register("10.75.0.2", make_placed("mch_ak_p", "wl-ack", None));
+    mock.register(
+        "10.75.0.3",
+        make_placed("mch_ak_c", "wl-ack", Some("pnt_ak")),
+    );
+    let (w_addr, w_h) = mock.spawn_tcp().await;
+    let ch = connect_worker(&format!("tcp://{w_addr}")).await.unwrap();
+    let tmp = std::env::temp_dir().join(format!("cordon-ack-{}", uuid::Uuid::new_v4()));
+    let app = HostApp::new(
+        Store::open(&tmp.join("cordon.db")).unwrap(),
+        cfg,
+        HostedClient::new(ch),
+        AuditLogger::start(tmp.join("audit.jsonl")),
+        true,
+    )
+    .unwrap();
+    let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d_addr = dl.local_addr().unwrap();
+    let al = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a_addr = al.local_addr().unwrap();
+    let dh = tokio::spawn(app.clone().serve_data(dl));
+    let ah = tokio::spawn(app.clone().serve_admin(al));
+    let client = reqwest::Client::new();
+
+    let _ = client
+        .get(format!("http://{d_addr}/v1/whoami"))
+        .header("x-cordon-test-peer", "10.75.0.2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .post(format!("http://{d_addr}/v1/attest"))
+            .header("x-cordon-test-peer", "10.75.0.3")
+            .json(&attest_payload("99999999999999999999999999999999"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // Mode 0: 200 non-JSON body -> rejected (502)!
+    let r0 = client
+        .post(format!("http://{a_addr}/admin/promote"))
+        .json(&serde_json::json!({"machine_id": "mch_ak_c"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r0.status().as_u16(), 502);
+    assert!(r0.text().await.unwrap().contains("malformed non-JSON"));
+
+    // Mode 1: 200 empty body -> rejected (502)!
+    mode.store(1, Ordering::SeqCst);
+    let r1 = client
+        .post(format!("http://{a_addr}/admin/fence-sync"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status().as_u16(), 502);
+    assert!(r1.text().await.unwrap().contains("empty body on HTTP 200"));
+
+    // Mode 2: 200 incomplete JSON {"ok":true} -> rejected (502)!
+    mode.store(2, Ordering::SeqCst);
+    let r2 = client
+        .post(format!("http://{a_addr}/admin/fence-sync"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status().as_u16(), 502);
+    assert!(r2.text().await.unwrap().contains("missing 'workload'"));
+
+    // Mode 3: 200 highest_epoch < required_epoch -> rejected (502)!
+    mode.store(3, Ordering::SeqCst);
+    let r3 = client
+        .post(format!("http://{a_addr}/admin/fence-sync"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status().as_u16(), 502);
+    assert!(r3
+        .text()
+        .await
+        .unwrap()
+        .contains("effective epoch 1 < required 2"));
+
+    // Mode 4: HTTP 204 No Content with empty body -> accepted (200 OK) and clears outbox!
+    mode.store(4, Ordering::SeqCst);
+    let r4 = client
+        .post(format!("http://{a_addr}/admin/fence-sync"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r4.status().as_u16(), 200);
+    assert!(app.store.pending_downstream_fences().is_empty());
+
+    dh.abort();
+    ah.abort();
+    w_h.abort();
+    srv.abort();
+}

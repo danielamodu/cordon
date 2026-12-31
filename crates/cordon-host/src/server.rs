@@ -28,7 +28,7 @@ use tonic::transport::Channel;
 
 use crate::audit::{AuditEvent, AuditLogger};
 use crate::config::HostConfig;
-use crate::store::{workload_of, AuthDecision, Store, StoreError};
+use crate::store::{workload_of, AuthDecision, FenceTarget, Store, StoreError};
 
 #[derive(Clone)]
 pub struct HostApp {
@@ -112,40 +112,75 @@ impl HostApp {
         map.remove(&(workload_id.to_owned(), epoch));
     }
 
-    fn has_downstream_fences(&self) -> bool {
-        self.config
-            .routes
-            .values()
-            .any(|r| r.fenced && r.fence_url.is_some())
-    }
-
-    /// Push monotonic `(workload_id, new_epoch)` to every configured fenced route's `fence_url`
-    /// in deterministic route-name order. Validates transport success, HTTP 2xx status, and
-    /// returned JSON `workload` / `highest_epoch` (when present). Never leaks secrets in errors.
-    async fn notify_downstream_fence(
-        &self,
-        workload_id: &str,
-        new_epoch: u64,
-    ) -> std::result::Result<(), Vec<String>> {
-        let mut targets: Vec<(&String, &crate::config::RouteConfig)> = self
+    fn configured_fence_targets(&self) -> Vec<FenceTarget> {
+        let mut targets: Vec<FenceTarget> = self
             .config
             .routes
             .iter()
-            .filter(|(_, r)| r.fenced && r.fence_url.is_some())
+            .filter_map(|(name, r)| {
+                if r.fenced {
+                    r.fence_url.as_ref().map(|url| FenceTarget {
+                        route_name: name.clone(),
+                        fence_url: url.clone(),
+                    })
+                } else {
+                    None
+                }
+            })
             .collect();
-        targets.sort_by(|a, b| a.0.cmp(b.0));
+        targets.sort();
+        targets
+    }
+
+    /// Push monotonic `(workload_id, required_epoch)` to every required `FenceTarget` in
+    /// deterministic order. Fails closed if any required target is missing, renamed, or changed
+    /// in the active configuration (newly added endpoints cannot substitute for original targets).
+    ///
+    /// # Strict Response Contract
+    /// A target acknowledgement is accepted ONLY if:
+    /// - HTTP 204 No Content with an empty body, OR
+    /// - HTTP 2xx with valid JSON containing BOTH `"workload"` (`== workload_id`) AND
+    ///   `"highest_epoch"` (`>= required_epoch`).
+    async fn notify_downstream_targets(
+        &self,
+        workload_id: &str,
+        required_epoch: u64,
+        required_targets: &[FenceTarget],
+    ) -> std::result::Result<(), Vec<String>> {
+        if required_targets.is_empty() {
+            return Err(vec![
+                "pending fence has empty required_targets; explicit admin retirement required"
+                    .to_owned(),
+            ]);
+        }
+
+        let mut sorted_targets: Vec<&FenceTarget> = required_targets.iter().collect();
+        sorted_targets.sort();
 
         let timeout = Duration::from_millis(self.config.upstream_timeout_ms);
         let mut failures = Vec::new();
 
-        for (route_name, route) in targets {
-            let fence_url = route.fence_url.as_deref().unwrap();
+        for target in sorted_targets {
+            let route_name = &target.route_name;
+            let Some(route) = self.config.routes.get(route_name) else {
+                failures.push(format!(
+                    "{route_name}: required fence target missing from active configuration (config drift)"
+                ));
+                continue;
+            };
+            if !route.fenced || route.fence_url.as_deref() != Some(target.fence_url.as_str()) {
+                failures.push(format!(
+                    "{route_name}: required fence_url changed or unfenced in active configuration (config drift)"
+                ));
+                continue;
+            }
+
             let mut req = self
                 .http_client
-                .post(fence_url)
+                .post(&target.fence_url)
                 .timeout(timeout)
                 .header("x-cordon-workload", workload_id)
-                .header("x-cordon-epoch", new_epoch.to_string());
+                .header("x-cordon-epoch", required_epoch.to_string());
             match (&route.secret_header, &route.secret_env) {
                 (Some(hdr), Some(env_name)) => match std::env::var(env_name) {
                     Ok(secret) => {
@@ -201,24 +236,56 @@ impl HostApp {
                 }
             };
 
-            if !body.is_empty() {
-                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
-                    if let Some(wl) = json.get("workload").and_then(|v| v.as_str()) {
-                        if wl != workload_id {
-                            failures.push(format!(
-                                "{route_name}: workload mismatch (expected '{workload_id}', got '{wl}')"
-                            ));
-                            continue;
-                        }
-                    }
-                    if let Some(eff) = json.get("highest_epoch").and_then(|v| v.as_u64()) {
-                        if eff < new_epoch {
-                            failures.push(format!(
-                                "{route_name}: effective epoch {eff} < required {new_epoch}"
-                            ));
-                            continue;
-                        }
-                    }
+            // Explicit acknowledgement contract:
+            // 1. HTTP 204 No Content with empty body is valid.
+            // 2. Otherwise body MUST be valid JSON containing matching `workload` AND `highest_epoch >= required_epoch`.
+            if status == StatusCode::NO_CONTENT && body.is_empty() {
+                continue;
+            }
+            if body.is_empty() {
+                failures.push(format!(
+                    "{route_name}: empty body on HTTP {} (use 204 No Content or JSON ack with workload & highest_epoch)",
+                    status.as_u16()
+                ));
+                continue;
+            }
+            let json = match serde_json::from_slice::<serde_json::Value>(&body) {
+                Ok(v) => v,
+                Err(_) => {
+                    failures.push(format!(
+                        "{route_name}: malformed non-JSON fence acknowledgement body"
+                    ));
+                    continue;
+                }
+            };
+            match json.get("workload").and_then(|v| v.as_str()) {
+                Some(wl) if wl == workload_id => {}
+                Some(wl) => {
+                    failures.push(format!(
+                        "{route_name}: workload mismatch (expected '{workload_id}', got '{wl}')"
+                    ));
+                    continue;
+                }
+                None => {
+                    failures.push(format!(
+                        "{route_name}: incomplete JSON ack (missing 'workload' field)"
+                    ));
+                    continue;
+                }
+            }
+            match json.get("highest_epoch").and_then(|v| v.as_u64()) {
+                Some(eff) if eff >= required_epoch => {}
+                Some(eff) => {
+                    failures.push(format!(
+                        "{route_name}: effective epoch {eff} < required {required_epoch}"
+                    ));
+                    continue;
+                }
+                None => {
+                    failures.push(format!(
+                        "{route_name}: incomplete JSON ack (missing 'highest_epoch' field)"
+                    ));
+                    continue;
                 }
             }
         }
@@ -231,7 +298,9 @@ impl HostApp {
     }
 
     /// Retry and clear all durable pending downstream fences (used on host startup recovery
-    /// and `POST /admin/fence-sync`). Holds each workload's write lock during recovery.
+    /// and `POST /admin/fence-sync`). Never clears an outbox entry merely because active config
+    /// omits fence URLs; every originally required target must acknowledge (or be explicitly
+    /// retired via `POST /admin/fence-retire`).
     pub async fn recover_pending_fences(
         &self,
     ) -> std::result::Result<Vec<(String, u64)>, Vec<String>> {
@@ -241,28 +310,45 @@ impl HostApp {
         }
         let mut recovered = Vec::new();
         let mut all_failures = Vec::new();
-        for (wl, req_ep) in pending {
-            let lock = self.workload_lock(&wl);
+        for pf in pending {
+            let lock = self.workload_lock(&pf.workload_id);
             let _wg = lock.write().await;
-            if self.has_downstream_fences() {
-                match self.notify_downstream_fence(&wl, req_ep).await {
-                    Ok(()) => {
-                        if let Err(e) = self.store.clear_pending_downstream_fence(&wl, req_ep) {
-                            all_failures.push(format!("{wl}: store clear failed: {e}"));
-                        } else {
-                            recovered.push((wl, req_ep));
-                        }
-                    }
-                    Err(fails) => {
-                        for f in fails {
-                            all_failures.push(format!("{wl}@{req_ep}: {f}"));
-                        }
+            let Some(current) = self
+                .store
+                .snapshot()
+                .pending_downstream_fences
+                .get(&pf.workload_id)
+                .cloned()
+            else {
+                continue;
+            };
+            match self
+                .notify_downstream_targets(
+                    &current.workload_id,
+                    current.required_epoch,
+                    &current.required_targets,
+                )
+                .await
+            {
+                Ok(()) => {
+                    if let Err(e) = self.store.clear_pending_downstream_fence(
+                        &current.workload_id,
+                        current.required_epoch,
+                    ) {
+                        all_failures
+                            .push(format!("{}: store clear failed: {e}", current.workload_id));
+                    } else {
+                        recovered.push((current.workload_id, current.required_epoch));
                     }
                 }
-            } else if let Err(e) = self.store.clear_pending_downstream_fence(&wl, req_ep) {
-                all_failures.push(format!("{wl}: store clear failed: {e}"));
-            } else {
-                recovered.push((wl, req_ep));
+                Err(fails) => {
+                    for f in fails {
+                        all_failures.push(format!(
+                            "{}@{}: {f}",
+                            current.workload_id, current.required_epoch
+                        ));
+                    }
+                }
             }
         }
         if all_failures.is_empty() {
@@ -517,28 +603,38 @@ impl HostApp {
                 } else {
                     (None, None, 0)
                 };
-            let record_fence = self.has_downstream_fences();
+            let fence_targets = self.configured_fence_targets();
             match self.store.attest_with_fence_outbox(
                 &placed,
                 &hygiene_json,
                 self.config.on_fork,
-                record_fence,
+                &fence_targets,
             ) {
                 Ok(inc) => {
                     let mut downstream_err: Option<Vec<String>> = None;
                     if let Some(wl) = auto_promote_wl.as_deref() {
                         if auto_promote_old_ep > 0 && inc.epoch > auto_promote_old_ep {
                             self.cancel_epoch(wl, auto_promote_old_ep);
-                            if record_fence {
+                            if let Some(pending) = self
+                                .store
+                                .snapshot()
+                                .pending_downstream_fences
+                                .get(&inc.workload_id)
+                                .cloned()
+                            {
                                 // Keep `auto_promote_guard` HELD until downstream fencing resolves!
                                 match self
-                                    .notify_downstream_fence(&inc.workload_id, inc.epoch)
+                                    .notify_downstream_targets(
+                                        &pending.workload_id,
+                                        pending.required_epoch,
+                                        &pending.required_targets,
+                                    )
                                     .await
                                 {
                                     Ok(()) => {
                                         if let Err(e) = self.store.clear_pending_downstream_fence(
-                                            &inc.workload_id,
-                                            inc.epoch,
+                                            &pending.workload_id,
+                                            pending.required_epoch,
                                         ) {
                                             downstream_err =
                                                 Some(vec![format!("clear outbox failed: {e}")]);
@@ -1098,6 +1194,95 @@ impl HostApp {
             }
         }
 
+        if method == Method::POST && path == "/admin/fence-retire" {
+            #[derive(Deserialize)]
+            struct RetireReq {
+                workload_id: String,
+                route_name: String,
+                fence_url: String,
+                reason: String,
+            }
+            let body = match read_limited_body(req.into_body(), 64 * 1024).await {
+                Ok(b) => b,
+                Err(c) => return error_response(c, "bad-body", "invalid body", false),
+            };
+            let parsed: RetireReq = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid-json",
+                        &e.to_string(),
+                        false,
+                    );
+                }
+            };
+            if parsed.reason.trim().is_empty() {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "missing-reason",
+                    "explicit retirement requires a non-empty audit reason",
+                    false,
+                );
+            }
+            let target = FenceTarget {
+                route_name: parsed.route_name.clone(),
+                fence_url: parsed.fence_url.clone(),
+            };
+            let lock = self.workload_lock(&parsed.workload_id);
+            let _wg = lock.write().await;
+            match self
+                .store
+                .retire_pending_fence_target(&parsed.workload_id, &target)
+            {
+                Ok(Some(remaining)) => {
+                    if let Err(e) = self.audit.record(AuditEvent {
+                        ts_ms: AuditEvent::now_ms(),
+                        req_id: uuid::Uuid::new_v4().to_string(),
+                        machine_id: "admin".to_owned(),
+                        from_point: None,
+                        workload_id: parsed.workload_id.clone(),
+                        epoch: 0,
+                        route: format!("/admin/fence-retire:{}", parsed.route_name),
+                        decision: format!("FENCE_TARGET_RETIRED:{}", parsed.reason.trim()),
+                        status: 200,
+                        latency_us: 0,
+                    }) {
+                        tracing::warn!(error = %e, "failed to enqueue fence-retire audit event");
+                    }
+                    if let Err(e) = self.audit.flush().await {
+                        tracing::warn!(error = %e, "failed to flush fence-retire audit log");
+                    }
+                    return json_response(
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "ok": true,
+                            "workload_id": parsed.workload_id,
+                            "retired": target,
+                            "remaining_targets": remaining
+                        }),
+                        false,
+                    );
+                }
+                Ok(None) => {
+                    return error_response(
+                        StatusCode::NOT_FOUND,
+                        "target-not-pending",
+                        "specified target is not present in workload's pending fence outbox",
+                        false,
+                    );
+                }
+                Err(e) => {
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "retire-error",
+                        &e.to_string(),
+                        false,
+                    );
+                }
+            }
+        }
+
         if method == Method::POST && path == "/admin/promote" {
             #[derive(Deserialize)]
             struct PromoteReq {
@@ -1152,26 +1337,36 @@ impl HostApp {
                 crate::store::IncarnationState::Active => {
                     // If a prior promotion committed in SQLite but downstream fencing failed,
                     // retrying /admin/promote completes the pending downstream fence under the write lock!
-                    if let Some(&req_ep) = snap.pending_downstream_fences.get(&inc.workload_id) {
+                    if let Some(pending) = snap
+                        .pending_downstream_fences
+                        .get(&inc.workload_id)
+                        .cloned()
+                    {
                         let lock = self.workload_lock(&inc.workload_id);
                         let _wg = lock.write().await;
-                        if let Err(fails) =
-                            self.notify_downstream_fence(&inc.workload_id, req_ep).await
+                        if let Err(fails) = self
+                            .notify_downstream_targets(
+                                &pending.workload_id,
+                                pending.required_epoch,
+                                &pending.required_targets,
+                            )
+                            .await
                         {
                             return error_response(
                                 StatusCode::BAD_GATEWAY,
                                 "downstream-fence-failed",
                                 &format!(
-                                    "downstream fence retry for epoch {req_ep} failed: {}",
+                                    "downstream fence retry for epoch {} failed: {}",
+                                    pending.required_epoch,
                                     fails.join("; ")
                                 ),
                                 false,
                             );
                         }
-                        if let Err(e) = self
-                            .store
-                            .clear_pending_downstream_fence(&inc.workload_id, req_ep)
-                        {
+                        if let Err(e) = self.store.clear_pending_downstream_fence(
+                            &pending.workload_id,
+                            pending.required_epoch,
+                        ) {
                             return error_response(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "fence-clear-error",
@@ -1212,19 +1407,29 @@ impl HostApp {
             let _write_guard = lock.write().await;
             cancel_handle.abort();
 
-            let record_fence = self.has_downstream_fences();
+            let fence_targets = self.configured_fence_targets();
             match self
                 .store
-                .promote_with_fence_outbox(&parsed.machine_id, record_fence)
+                .promote_with_fence_outbox(&parsed.machine_id, &fence_targets)
             {
                 Ok(res) => {
                     if old_epoch > 0 {
                         self.cancel_epoch(&inc.workload_id, old_epoch);
                     }
                     self.prune_epoch_tokens(&res.workload_id, res.new_epoch);
-                    if record_fence {
+                    if let Some(pending) = self
+                        .store
+                        .snapshot()
+                        .pending_downstream_fences
+                        .get(&res.workload_id)
+                        .cloned()
+                    {
                         if let Err(fails) = self
-                            .notify_downstream_fence(&res.workload_id, res.new_epoch)
+                            .notify_downstream_targets(
+                                &pending.workload_id,
+                                pending.required_epoch,
+                                &pending.required_targets,
+                            )
                             .await
                         {
                             return error_response(
@@ -1232,16 +1437,16 @@ impl HostApp {
                                 "downstream-fence-failed",
                                 &format!(
                                     "promotion committed epoch {} but downstream fencing failed (workload blocked until retry/fence-sync): {}",
-                                    res.new_epoch,
+                                    pending.required_epoch,
                                     fails.join("; ")
                                 ),
                                 false,
                             );
                         }
-                        if let Err(e) = self
-                            .store
-                            .clear_pending_downstream_fence(&res.workload_id, res.new_epoch)
-                        {
+                        if let Err(e) = self.store.clear_pending_downstream_fence(
+                            &pending.workload_id,
+                            pending.required_epoch,
+                        ) {
                             return error_response(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "fence-clear-error",
@@ -1345,48 +1550,49 @@ impl HostApp {
                     }
                     let lock = self.workload_lock(&inc.workload_id);
                     let _wg = lock.write().await;
-                    let record_fence = self.has_downstream_fences();
+                    let fence_targets = self.configured_fence_targets();
                     match self
                         .store
-                        .revoke_machine_with_fence_outbox(&mid, record_fence)
+                        .revoke_machine_with_fence_outbox(&mid, &fence_targets)
                     {
                         Ok(res) => {
-                            if record_fence {
-                                let mut to_fence = res.fenced_workloads.clone();
-                                if to_fence.is_empty() {
-                                    if let Some(&pending_ep) = self
-                                        .store
-                                        .snapshot()
-                                        .pending_downstream_fences
-                                        .get(&inc.workload_id)
-                                    {
-                                        to_fence.push((inc.workload_id.clone(), pending_ep));
-                                    }
+                            if let Some(pending) = self
+                                .store
+                                .snapshot()
+                                .pending_downstream_fences
+                                .get(&inc.workload_id)
+                                .cloned()
+                            {
+                                if let Err(fails) = self
+                                    .notify_downstream_targets(
+                                        &pending.workload_id,
+                                        pending.required_epoch,
+                                        &pending.required_targets,
+                                    )
+                                    .await
+                                {
+                                    return error_response(
+                                        StatusCode::BAD_GATEWAY,
+                                        "downstream-fence-failed",
+                                        &format!(
+                                            "revocation committed epoch {} for {} but downstream fencing failed: {}",
+                                            pending.required_epoch,
+                                            pending.workload_id,
+                                            fails.join("; ")
+                                        ),
+                                        false,
+                                    );
                                 }
-                                for (wl, fence_ep) in to_fence {
-                                    if let Err(fails) =
-                                        self.notify_downstream_fence(&wl, fence_ep).await
-                                    {
-                                        return error_response(
-                                            StatusCode::BAD_GATEWAY,
-                                            "downstream-fence-failed",
-                                            &format!(
-                                                "revocation committed epoch {fence_ep} for {wl} but downstream fencing failed: {}",
-                                                fails.join("; ")
-                                            ),
-                                            false,
-                                        );
-                                    }
-                                    if let Err(e) =
-                                        self.store.clear_pending_downstream_fence(&wl, fence_ep)
-                                    {
-                                        return error_response(
-                                            StatusCode::INTERNAL_SERVER_ERROR,
-                                            "fence-clear-error",
-                                            &e.to_string(),
-                                            false,
-                                        );
-                                    }
+                                if let Err(e) = self.store.clear_pending_downstream_fence(
+                                    &pending.workload_id,
+                                    pending.required_epoch,
+                                ) {
+                                    return error_response(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "fence-clear-error",
+                                        &e.to_string(),
+                                        false,
+                                    );
                                 }
                             }
                             if let Err(e) = self.audit.flush().await {
@@ -1468,43 +1674,55 @@ impl HostApp {
                     }
                 };
 
-                let record_fence = self.has_downstream_fences();
+                let fence_targets = self.configured_fence_targets();
                 match self
                     .store
-                    .revoke_point_with_fence_outbox(&pid, record_fence)
+                    .revoke_point_with_fence_outbox(&pid, &fence_targets)
                 {
                     Ok(res) => {
-                        if record_fence {
-                            let mut all_fails = Vec::new();
-                            for (wl, fence_ep) in &res.fenced_workloads {
-                                match self.notify_downstream_fence(wl, *fence_ep).await {
+                        let snap = self.store.snapshot();
+                        let mut all_fails = Vec::new();
+                        for (wl, _fence_ep) in &res.fenced_workloads {
+                            if let Some(pending) = snap.pending_downstream_fences.get(wl) {
+                                match self
+                                    .notify_downstream_targets(
+                                        &pending.workload_id,
+                                        pending.required_epoch,
+                                        &pending.required_targets,
+                                    )
+                                    .await
+                                {
                                     Ok(()) => {
-                                        if let Err(e) =
-                                            self.store.clear_pending_downstream_fence(wl, *fence_ep)
-                                        {
+                                        if let Err(e) = self.store.clear_pending_downstream_fence(
+                                            &pending.workload_id,
+                                            pending.required_epoch,
+                                        ) {
                                             all_fails
                                                 .push(format!("{wl}: store clear failed: {e}"));
                                         }
                                     }
                                     Err(fails) => {
                                         for f in fails {
-                                            all_fails.push(format!("{wl}@{fence_ep}: {f}"));
+                                            all_fails.push(format!(
+                                                "{wl}@{}: {f}",
+                                                pending.required_epoch
+                                            ));
                                         }
                                     }
                                 }
                             }
-                            if !all_fails.is_empty() {
-                                drop(guards);
-                                return error_response(
-                                    StatusCode::BAD_GATEWAY,
-                                    "downstream-fence-failed",
-                                    &format!(
-                                        "point revocation committed but downstream fencing failed: {}",
-                                        all_fails.join("; ")
-                                    ),
-                                    false,
-                                );
-                            }
+                        }
+                        if !all_fails.is_empty() {
+                            drop(guards);
+                            return error_response(
+                                StatusCode::BAD_GATEWAY,
+                                "downstream-fence-failed",
+                                &format!(
+                                    "point revocation committed but downstream fencing failed: {}",
+                                    all_fails.join("; ")
+                                ),
+                                false,
+                            );
                         }
                         drop(guards);
                         if let Err(e) = self.audit.flush().await {

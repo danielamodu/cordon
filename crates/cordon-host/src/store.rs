@@ -65,16 +65,30 @@ pub struct Workload {
     pub active_machine_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FenceTarget {
+    pub route_name: String,
+    pub fence_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFence {
+    pub workload_id: String,
+    pub required_epoch: u64,
+    pub required_targets: Vec<FenceTarget>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthSnapshot {
     pub workloads: HashMap<String, Workload>,
     pub incarnations: HashMap<String, Incarnation>,
     pub revoked_points: HashSet<String>,
-    /// Durable outbox of `(workload_id -> required_epoch)` transitions whose downstream
-    /// `fence_url` acknowledgement is still incomplete. While present, all fenced writes
-    /// for `workload_id` are blocked with `503 downstream-fence-pending` — even across crashes.
+    /// Durable outbox of `(workload_id -> PendingFence)` transitions whose downstream
+    /// `fence_url` acknowledgements are still incomplete. While present, all fenced writes
+    /// for `workload_id` are blocked with `503 downstream-fence-pending` — even across crashes
+    /// and configuration drift.
     #[serde(default)]
-    pub pending_downstream_fences: HashMap<String, u64>,
+    pub pending_downstream_fences: HashMap<String, PendingFence>,
 }
 
 #[derive(Debug, Error)]
@@ -206,11 +220,17 @@ impl Store {
             CREATE TABLE IF NOT EXISTS pending_downstream_fences (
                 workload_id TEXT PRIMARY KEY,
                 required_epoch INTEGER NOT NULL,
+                required_targets_json TEXT NOT NULL DEFAULT '[]',
                 updated_at INTEGER NOT NULL
             );
             ",
         )
         .context("initializing cordon sqlite schema")?;
+        // Forward-compatible migration for existing DBs created before T8.13.
+        let _ = conn.execute(
+            "ALTER TABLE pending_downstream_fences ADD COLUMN required_targets_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
 
         let snap = load_snapshot(&conn)?;
         Ok(Self {
@@ -314,7 +334,7 @@ impl Store {
         hygiene_json: &str,
         on_fork: OnForkPolicy,
     ) -> std::result::Result<Incarnation, StoreError> {
-        self.attest_with_fence_outbox(placed, hygiene_json, on_fork, false)
+        self.attest_with_fence_outbox(placed, hygiene_json, on_fork, &[])
     }
 
     pub fn attest_with_fence_outbox(
@@ -322,7 +342,7 @@ impl Store {
         placed: &Placed,
         hygiene_json: &str,
         on_fork: OnForkPolicy,
-        record_pending_fence: bool,
+        required_targets: &[FenceTarget],
     ) -> std::result::Result<Incarnation, StoreError> {
         let _ = self.register_or_get(placed, true)?;
 
@@ -400,8 +420,8 @@ impl Store {
                 ],
             )
             .map_err(anyhow::Error::from)?;
-            if record_pending_fence && workload.active_epoch > 0 {
-                upsert_pending_fence_tx(&tx, &inc.workload_id, new_epoch, ts)?;
+            if !required_targets.is_empty() && workload.active_epoch > 0 {
+                upsert_pending_fence_tx(&tx, &inc.workload_id, new_epoch, required_targets, ts)?;
             }
         } else {
             tx.execute(
@@ -420,13 +440,13 @@ impl Store {
     /// Atomically promote a `STANDBY` (or already `ACTIVE`) incarnation to the next monotonic epoch,
     /// permanently fencing the previous active incarnation.
     pub fn promote(&self, machine_id: &str) -> std::result::Result<PromoteResult, StoreError> {
-        self.promote_with_fence_outbox(machine_id, false)
+        self.promote_with_fence_outbox(machine_id, &[])
     }
 
     pub fn promote_with_fence_outbox(
         &self,
         machine_id: &str,
-        record_pending_fence: bool,
+        required_targets: &[FenceTarget],
     ) -> std::result::Result<PromoteResult, StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
@@ -484,8 +504,8 @@ impl Store {
         )
         .map_err(anyhow::Error::from)?;
 
-        if record_pending_fence {
-            upsert_pending_fence_tx(&tx, &inc.workload_id, new_epoch, now_ms())?;
+        if !required_targets.is_empty() {
+            upsert_pending_fence_tx(&tx, &inc.workload_id, new_epoch, required_targets, now_ms())?;
         }
 
         tx.commit().map_err(anyhow::Error::from)?;
@@ -504,16 +524,16 @@ impl Store {
         &self,
         machine_id: &str,
     ) -> std::result::Result<RevokeResult, StoreError> {
-        self.revoke_machine_with_fence_outbox(machine_id, false)
+        self.revoke_machine_with_fence_outbox(machine_id, &[])
     }
 
     /// Permanently revoke a specific machine incarnation. If the machine was the workload's
     /// active writer, atomically advances the workload's monotonic fencing epoch and records
-    /// a durable pending downstream fence entry (when `record_pending_fence` is true).
+    /// a durable pending downstream fence entry with `required_targets`.
     pub fn revoke_machine_with_fence_outbox(
         &self,
         machine_id: &str,
-        record_pending_fence: bool,
+        required_targets: &[FenceTarget],
     ) -> std::result::Result<RevokeResult, StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
@@ -543,8 +563,8 @@ impl Store {
                 params![fence_epoch as i64, inc.workload_id, inc.machine_id],
             )
             .map_err(anyhow::Error::from)?;
-            if record_pending_fence {
-                upsert_pending_fence_tx(&tx, &inc.workload_id, fence_epoch, ts)?;
+            if !required_targets.is_empty() {
+                upsert_pending_fence_tx(&tx, &inc.workload_id, fence_epoch, required_targets, ts)?;
             }
             fenced_workloads.push((inc.workload_id.clone(), fence_epoch));
         }
@@ -611,16 +631,16 @@ impl Store {
 
     /// Permanently revoke a Point and all existing (multi-generation) + future descendants forked from it.
     pub fn revoke_point(&self, point_id: &str) -> std::result::Result<RevokeResult, StoreError> {
-        self.revoke_point_with_fence_outbox(point_id, false)
+        self.revoke_point_with_fence_outbox(point_id, &[])
     }
 
     /// Permanently revoke a Point and its descendants; for every workload whose active writer is
     /// revoked, atomically advances that workload's monotonic fencing epoch and records a durable
-    /// pending downstream fence entry (when `record_pending_fence` is true).
+    /// pending downstream fence entry with `required_targets`.
     pub fn revoke_point_with_fence_outbox(
         &self,
         point_id: &str,
-        record_pending_fence: bool,
+        required_targets: &[FenceTarget],
     ) -> std::result::Result<RevokeResult, StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
@@ -693,8 +713,14 @@ impl Store {
                             params![fence_epoch as i64, inc.workload_id, m],
                         )
                         .map_err(anyhow::Error::from)?;
-                        if record_pending_fence {
-                            upsert_pending_fence_tx(&tx, &inc.workload_id, fence_epoch, ts)?;
+                        if !required_targets.is_empty() {
+                            upsert_pending_fence_tx(
+                                &tx,
+                                &inc.workload_id,
+                                fence_epoch,
+                                required_targets,
+                                ts,
+                            )?;
                         }
                         fenced_map.insert(inc.workload_id, fence_epoch);
                     }
@@ -732,15 +758,55 @@ impl Store {
         Ok(())
     }
 
+    /// Explicitly retire a decommissioned downstream target from a workload's pending fence outbox.
+    /// Returns the remaining unacknowledged targets (empty means the outbox entry was cleared).
+    pub fn retire_pending_fence_target(
+        &self,
+        workload_id: &str,
+        target: &FenceTarget,
+    ) -> Result<Option<Vec<FenceTarget>>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT required_epoch, required_targets_json FROM pending_downstream_fences WHERE workload_id = ?1",
+                params![workload_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((_ep, json)) = existing else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let mut targets: Vec<FenceTarget> = serde_json::from_str(&json).unwrap_or_default();
+        let before = targets.len();
+        targets.retain(|t| t != target);
+        if targets.len() == before {
+            tx.commit()?;
+            return Ok(None);
+        }
+        if targets.is_empty() {
+            tx.execute(
+                "DELETE FROM pending_downstream_fences WHERE workload_id = ?1",
+                params![workload_id],
+            )?;
+        } else {
+            let new_json = serde_json::to_string(&targets)?;
+            tx.execute(
+                "UPDATE pending_downstream_fences SET required_targets_json = ?1, updated_at = ?2 WHERE workload_id = ?3",
+                params![new_json, now_ms(), workload_id],
+            )?;
+        }
+        tx.commit()?;
+        self.publish_snapshot(&conn)?;
+        Ok(Some(targets))
+    }
+
     /// Return all incomplete durable downstream fences sorted deterministically by `workload_id`.
-    pub fn pending_downstream_fences(&self) -> Vec<(String, u64)> {
+    pub fn pending_downstream_fences(&self) -> Vec<PendingFence> {
         let snap = self.snapshot();
-        let mut out: Vec<(String, u64)> = snap
-            .pending_downstream_fences
-            .iter()
-            .map(|(w, &ep)| (w.clone(), ep))
-            .collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut out: Vec<PendingFence> = snap.pending_downstream_fences.values().cloned().collect();
+        out.sort_by(|a, b| a.workload_id.cmp(&b.workload_id));
         out
     }
 
@@ -786,12 +852,10 @@ impl Store {
             }
             IncarnationState::Active => {
                 if fenced_route {
-                    if let Some(&required_epoch) =
-                        snap.pending_downstream_fences.get(&inc.workload_id)
-                    {
+                    if let Some(pending) = snap.pending_downstream_fences.get(&inc.workload_id) {
                         return AuthDecision::DownstreamFencePending {
                             workload_id: inc.workload_id.clone(),
-                            required_epoch,
+                            required_epoch: pending.required_epoch,
                         };
                     }
                 }
@@ -821,15 +885,38 @@ fn upsert_pending_fence_tx(
     tx: &rusqlite::Transaction<'_>,
     workload_id: &str,
     required_epoch: u64,
+    new_targets: &[FenceTarget],
     ts: i64,
 ) -> Result<()> {
+    let existing: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT required_epoch, required_targets_json FROM pending_downstream_fences WHERE workload_id = ?1",
+            params![workload_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (merged_epoch, mut merged_targets): (u64, Vec<FenceTarget>) = match existing {
+        Some((old_ep, old_json)) => {
+            let old_targets: Vec<FenceTarget> = serde_json::from_str(&old_json).unwrap_or_default();
+            ((old_ep as u64).max(required_epoch), old_targets)
+        }
+        None => (required_epoch, Vec::new()),
+    };
+    for t in new_targets {
+        if !merged_targets.contains(t) {
+            merged_targets.push(t.clone());
+        }
+    }
+    merged_targets.sort();
+    let targets_json = serde_json::to_string(&merged_targets)?;
     tx.execute(
-        "INSERT INTO pending_downstream_fences (workload_id, required_epoch, updated_at)
-         VALUES (?1, ?2, ?3)
+        "INSERT INTO pending_downstream_fences (workload_id, required_epoch, required_targets_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(workload_id) DO UPDATE SET
-           required_epoch = MAX(pending_downstream_fences.required_epoch, excluded.required_epoch),
+           required_epoch = excluded.required_epoch,
+           required_targets_json = excluded.required_targets_json,
            updated_at = excluded.updated_at",
-        params![workload_id, required_epoch as i64, ts],
+        params![workload_id, merged_epoch as i64, targets_json, ts],
     )?;
     Ok(())
 }
@@ -1033,14 +1120,28 @@ fn load_snapshot(conn: &Connection) -> Result<AuthSnapshot> {
 
     let mut pending_downstream_fences = HashMap::new();
     {
-        let mut stmt =
-            conn.prepare("SELECT workload_id, required_epoch FROM pending_downstream_fences")?;
+        let mut stmt = conn.prepare(
+            "SELECT workload_id, required_epoch, required_targets_json FROM pending_downstream_fences",
+        )?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, String>(2)?,
+            ))
         })?;
         for r in rows {
-            let (wl, ep) = r?;
-            pending_downstream_fences.insert(wl, ep);
+            let (wl, ep, json) = r?;
+            let required_targets: Vec<FenceTarget> =
+                serde_json::from_str(&json).unwrap_or_default();
+            pending_downstream_fences.insert(
+                wl.clone(),
+                PendingFence {
+                    workload_id: wl,
+                    required_epoch: ep,
+                    required_targets,
+                },
+            );
         }
     }
 

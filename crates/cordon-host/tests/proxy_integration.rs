@@ -948,8 +948,8 @@ async fn proxy_regression_downstream_fence_rejects_already_received_paused_stale
                             }
                             return Ok::<_, Infallible>(
                                 Response::builder()
-                                    .status(200)
-                                    .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                                    .status(204)
+                                    .body(Full::new(Bytes::new()))
                                     .unwrap(),
                             );
                         }
