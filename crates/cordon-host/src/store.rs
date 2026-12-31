@@ -234,17 +234,6 @@ impl Store {
         ensure_workload_tx(&tx, &workload_id)?;
         let workload = get_workload_tx(&tx, &workload_id)?.unwrap();
 
-        // Automatically record point_lineage when a new fork Point arrives for a workload
-        // with a known active machine, so multi-generation revocation works without manual admin calls.
-        if let (Some(pt), Some(active_mid)) = (from_point.as_deref(), workload.active_machine_id.as_deref()) {
-            if active_mid != placed.id {
-                tx.execute(
-                    "INSERT OR IGNORE INTO point_lineage (point_id, source_machine_id, recorded_at) VALUES (?1, ?2, ?3)",
-                    params![pt, active_mid, ts],
-                )?;
-            }
-        }
-
         let is_revoked_lineage = match from_point.as_deref() {
             Some(pt) => is_point_or_ancestor_revoked_tx(&tx, pt)?,
             None => false,
@@ -1027,26 +1016,42 @@ mod tests {
     }
 
     #[test]
-    fn store_automatic_multi_generation_lineage_revocation() {
-        let db = temp_db("auto-lineage");
+    fn store_late_point_lineage_registration_preserves_true_parent() {
+        let db = temp_db("late-lineage");
         let store = Store::open(&db).unwrap();
 
-        let p = placed("mch_p", "w-auto", None);
-        let c1 = placed("mch_c1", "w-auto", Some("pnt_gen1"));
-        let gc = placed("mch_gc", "w-auto", Some("pnt_gen2"));
+        let a = placed("mch_a", "w-lineage", None);
+        let b = placed("mch_b", "w-lineage", Some("pnt_from_a_for_b"));
+        let late_from_a = placed("mch_late_from_a", "w-lineage", Some("pnt_a_early"));
 
-        // Parent becomes ACTIVE (Epoch 1)
-        store.register_or_get(&p, false).unwrap();
-        // Child forks from pnt_gen1 -> auto-records pnt_gen1 -> mch_p, then promotes to ACTIVE (Epoch 2)
-        store.attest(&c1, "{}", OnForkPolicy::Standby).unwrap();
-        store.promote("mch_c1").unwrap();
-        // Grandchild forks from pnt_gen2 -> auto-records pnt_gen2 -> mch_c1 (NO manual record_point_lineage!)
-        store.attest(&gc, "{}", OnForkPolicy::Standby).unwrap();
+        // Machine A is active and captures pnt_a_early + pnt_from_a_for_b (recorded at capture time).
+        store.register_or_get(&a, false).unwrap();
+        store.record_point_lineage("pnt_a_early", "mch_a").unwrap();
+        store.record_point_lineage("pnt_from_a_for_b", "mch_a").unwrap();
 
-        // Revoking pnt_gen1 must automatically revoke both c1 AND grandchild gc!
-        let rev = store.revoke_point("pnt_gen1").unwrap();
-        assert_eq!(rev.revoked_machines, vec!["mch_c1", "mch_gc"]);
-        assert_eq!(rev.revoked_points, vec!["pnt_gen1", "pnt_gen2"]);
-        assert_eq!(store.authorize_request("mch_gc", true), AuthDecision::Revoked);
+        // Machine B forks from pnt_from_a_for_b and is promoted to ACTIVE (Epoch 2).
+        store.attest(&b, "{}", OnForkPolicy::Standby).unwrap();
+        store.promote("mch_b").unwrap();
+
+        // Later, while Machine B is ACTIVE, a descendant of pnt_a_early registers.
+        // register_or_get MUST NOT overwrite or misattribute pnt_a_early to Machine B!
+        store.attest(&late_from_a, "{}", OnForkPolicy::Standby).unwrap();
+
+        // Revoking pnt_from_a_for_b (Machine B's branch) MUST NOT revoke mch_late_from_a!
+        let rev_b = store.revoke_point("pnt_from_a_for_b").unwrap();
+        assert_eq!(rev_b.revoked_machines, vec!["mch_b"]);
+        assert_ne!(
+            store.authorize_request("mch_late_from_a", false),
+            AuthDecision::Revoked,
+            "mch_late_from_a was misattributed to Machine B!"
+        );
+
+        // Revoking pnt_a_early directly revokes mch_late_from_a.
+        let rev_a = store.revoke_point("pnt_a_early").unwrap();
+        assert_eq!(rev_a.revoked_machines, vec!["mch_late_from_a"]);
+        assert_eq!(
+            store.authorize_request("mch_late_from_a", false),
+            AuthDecision::Revoked
+        );
     }
 }
