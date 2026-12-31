@@ -101,10 +101,37 @@ pub mod linux_ops {
     const CGROUP_ROOT: &str = "/sys/fs/cgroup";
     const CGROUP_WORKLOAD: &str = "/sys/fs/cgroup/cordon-workload";
 
+    /// Verify that every discovered workload PID is present in `cgroup.procs` (rejects partial migration).
+    pub fn verify_cgroup_membership(
+        discovered: &[i32],
+        members: &HashSet<i32>,
+    ) -> Result<(), Vec<i32>> {
+        let missing: Vec<i32> = discovered
+            .iter()
+            .copied()
+            .filter(|pid| !members.contains(pid))
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(missing)
+        }
+    }
+
+    fn read_cgroup_procs(procs_file: &str) -> Result<HashSet<i32>, std::io::Error> {
+        let content = fs::read_to_string(procs_file)?;
+        Ok(content
+            .lines()
+            .filter_map(|l| l.trim().parse::<i32>().ok())
+            .collect())
+    }
+
     /// Enumerate user workload PIDs while strictly excluding PID 1 (`virtax-init`),
-    /// self (`cordon-agent`), sibling `/virtax/services/*`, and kernel threads (empty `/proc/<pid>/cmdline`).
+    /// self (`cordon-agent`), sibling `/virtax/services/*` (via kernel-resolved `/proc/<pid>/exe`,
+    /// NOT spoofable `argv[0]`/`cmdline`), and kernel threads (empty `/proc/<pid>/cmdline`).
     pub fn discover_workload_pids() -> Vec<i32> {
         let my_pid = std::process::id() as i32;
+        let my_exe = fs::read_link("/proc/self/exe").ok();
         let mut pids = Vec::new();
         let Ok(entries) = fs::read_dir("/proc") else {
             return pids;
@@ -125,9 +152,14 @@ pub mod linux_ops {
             if cmdline.is_empty() {
                 continue;
             }
-            let cmd_str = String::from_utf8_lossy(&cmdline);
-            if cmd_str.contains("/virtax/services/") || cmd_str.contains("cordon-agent") {
-                continue;
+            // Use kernel-resolved /proc/<pid>/exe rather than spoofable cmdline strings.
+            if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) {
+                if my_exe.as_ref() == Some(&exe) {
+                    continue;
+                }
+                if exe.starts_with("/virtax/services/") {
+                    continue;
+                }
             }
             pids.push(pid);
         }
@@ -157,15 +189,17 @@ pub mod linux_ops {
         }
     }
 
-    fn is_pid_stopped(pid: i32) -> bool {
-        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
-            return true; // Process exited.
-        };
-        status
-            .lines()
-            .find(|l| l.starts_with("State:"))
-            .map(|l| l.contains("\tT") || l.contains("\tt") || l.contains("stopped"))
-            .unwrap_or(false)
+    fn is_pid_stopped(pid: i32) -> Result<bool, std::io::Error> {
+        match fs::read_to_string(format!("/proc/{pid}/status")) {
+            Ok(status) => Ok(status
+                .lines()
+                .find(|l| l.starts_with("State:"))
+                .map(|l| l.contains("\tT") || l.contains("\tt") || l.contains("stopped"))
+                .unwrap_or(false)),
+            // Only NotFound proves the process exited; PermissionDenied/other errors fail closed!
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn freeze_workloads() -> Result<String, String> {
@@ -173,18 +207,29 @@ pub mod linux_ops {
         if let Some(freeze_file) = ensure_cgroup2_workload() {
             let procs_file = format!("{CGROUP_WORKLOAD}/cgroup.procs");
             let events_file = format!("{CGROUP_WORKLOAD}/cgroup.events");
+            let mut migration_ok = true;
             for pid in &pids {
-                let _ = fs::write(&procs_file, format!("{pid}\n"));
+                if let Err(e) = fs::write(&procs_file, format!("{pid}\n")) {
+                    if e.kind() != std::io::ErrorKind::NotFound && e.raw_os_error() != Some(libc::ESRCH) {
+                        migration_ok = false;
+                    }
+                }
             }
-            if fs::write(&freeze_file, b"1\n").is_ok() {
-                // Verify `frozen 1` in cgroup.events and sweep any mid-window spawned PIDs (bounded 100ms).
+            if migration_ok && fs::write(&freeze_file, b"1\n").is_ok() {
+                // Verify BOTH `frozen 1` in cgroup.events AND complete cgroup.procs membership!
                 for _ in 0..50 {
-                    for pid in discover_workload_pids() {
+                    let current = discover_workload_pids();
+                    for pid in &current {
                         let _ = fs::write(&procs_file, format!("{pid}\n"));
                     }
-                    if let Ok(ev) = fs::read_to_string(&events_file) {
-                        if ev.lines().any(|l| l.trim() == "frozen 1") {
-                            return Ok("cgroup2".to_owned());
+                    let is_frozen = fs::read_to_string(&events_file)
+                        .map(|ev| ev.lines().any(|l| l.trim() == "frozen 1"))
+                        .unwrap_or(false);
+                    if is_frozen {
+                        if let Ok(members) = read_cgroup_procs(&procs_file) {
+                            if verify_cgroup_membership(&current, &members).is_ok() {
+                                return Ok("cgroup2".to_owned());
+                            }
                         }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(2));
@@ -210,7 +255,20 @@ pub mod linux_ops {
         }
         for _ in 0..25 {
             let remaining = discover_workload_pids();
-            if remaining.iter().all(|&pid| is_pid_stopped(pid)) {
+            let mut all_stopped = true;
+            for pid in remaining {
+                match is_pid_stopped(pid) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        all_stopped = false;
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(format!("cannot verify stopped state for pid {pid}: {e}"));
+                    }
+                }
+            }
+            if all_stopped {
                 return Ok("sigstop".to_owned());
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -294,26 +352,17 @@ pub mod linux_ops {
         for (seq, (lip, lport, rip, rport)) in targets.into_iter().enumerate() {
             // nlmsghdr (16 bytes) + inet_diag_req_v2 (56 bytes) = 72 bytes
             let mut buf = [0u8; 72];
-            // nlmsg_len = 72
             buf[0..4].copy_from_slice(&72u32.to_ne_bytes());
-            // nlmsg_type = SOCK_DESTROY (21)
             buf[4..6].copy_from_slice(&SOCK_DESTROY.to_ne_bytes());
-            // nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK
             buf[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
-            // nlmsg_seq
             buf[8..12].copy_from_slice(&((seq as u32) + 1).to_ne_bytes());
-            // inet_diag_req_v2 at offset 16:
-            buf[16] = libc::AF_INET as u8; // sdiag_family
-            buf[17] = libc::IPPROTO_TCP as u8; // sdiag_protocol
-            buf[18] = 0; // idiag_ext
-            buf[19] = 0; // pad
-            buf[20..24].copy_from_slice(&((1u32 << 1) | (1u32 << 2)).to_ne_bytes()); // idiag_states
-            // inet_diag_sockid at offset 24:
-            buf[24..26].copy_from_slice(&lport.to_be_bytes()); // idiag_sport
-            buf[26..28].copy_from_slice(&rport.to_be_bytes()); // idiag_dport
-            buf[28..32].copy_from_slice(&lip.to_ne_bytes()); // idiag_src[0]
-            buf[44..48].copy_from_slice(&rip.to_ne_bytes()); // idiag_dst[0]
-            // idiag_cookie = [u32::MAX, u32::MAX] (INET_DIAG_NOCOOKIE) at offset 64..72
+            buf[16] = libc::AF_INET as u8;
+            buf[17] = libc::IPPROTO_TCP as u8;
+            buf[20..24].copy_from_slice(&((1u32 << 1) | (1u32 << 2)).to_ne_bytes());
+            buf[24..26].copy_from_slice(&lport.to_be_bytes());
+            buf[26..28].copy_from_slice(&rport.to_be_bytes());
+            buf[28..32].copy_from_slice(&lip.to_ne_bytes());
+            buf[44..48].copy_from_slice(&rip.to_ne_bytes());
             buf[64..68].copy_from_slice(&u32::MAX.to_ne_bytes());
             buf[68..72].copy_from_slice(&u32::MAX.to_ne_bytes());
 
@@ -328,9 +377,43 @@ pub mod linux_ops {
                         libc::MSG_DONTWAIT,
                     )
                 };
-                if n >= 20 {
-                    let err_code = i32::from_ne_bytes([ack[16], ack[17], ack[18], ack[19]]);
-                    if err_code == 0 {
+                if n >= 20 && i32::from_ne_bytes([ack[16], ack[17], ack[18], ack[19]]) == 0 {
+                    destroyed += 1;
+                }
+            }
+        }
+
+        // Also inspect IPv6 ESTABLISHED / SYN_SENT sockets in /proc/net/tcp6 (skipping ::1 loopback).
+        if let Ok(content6) = fs::read_to_string("/proc/net/tcp6") {
+            let v6_targets = super::parse_proc_net_tcp6(&content6);
+            for (seq, (lip6, lport, rip6, rport)) in v6_targets.into_iter().enumerate() {
+                let mut buf = [0u8; 72];
+                buf[0..4].copy_from_slice(&72u32.to_ne_bytes());
+                buf[4..6].copy_from_slice(&SOCK_DESTROY.to_ne_bytes());
+                buf[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
+                buf[8..12].copy_from_slice(&((seq as u32) + 10_000).to_ne_bytes());
+                buf[16] = libc::AF_INET6 as u8;
+                buf[17] = libc::IPPROTO_TCP as u8;
+                buf[20..24].copy_from_slice(&((1u32 << 1) | (1u32 << 2)).to_ne_bytes());
+                buf[24..26].copy_from_slice(&lport.to_be_bytes());
+                buf[26..28].copy_from_slice(&rport.to_be_bytes());
+                buf[28..44].copy_from_slice(&lip6);
+                buf[44..60].copy_from_slice(&rip6);
+                buf[64..68].copy_from_slice(&u32::MAX.to_ne_bytes());
+                buf[68..72].copy_from_slice(&u32::MAX.to_ne_bytes());
+
+                let sent = unsafe { libc::send(fd, buf.as_ptr() as *const libc::c_void, buf.len(), 0) };
+                if sent == buf.len() as isize {
+                    let mut ack = [0u8; 128];
+                    let n = unsafe {
+                        libc::recv(
+                            fd,
+                            ack.as_mut_ptr() as *mut libc::c_void,
+                            ack.len(),
+                            libc::MSG_DONTWAIT,
+                        )
+                    };
+                    if n >= 20 && i32::from_ne_bytes([ack[16], ack[17], ack[18], ack[19]]) == 0 {
                         destroyed += 1;
                     }
                 }
@@ -354,5 +437,96 @@ pub mod linux_ops {
     }
     pub fn destroy_stale_tcp_sockets() -> u64 {
         0
+    }
+}
+
+/// Platform-independent helper: verify every discovered PID appears in `cgroup.procs` (rejects partial migration).
+pub fn verify_cgroup_membership_set(
+    discovered: &[i32],
+    members: &std::collections::HashSet<i32>,
+) -> Result<(), Vec<i32>> {
+    let missing: Vec<i32> = discovered
+        .iter()
+        .copied()
+        .filter(|pid| !members.contains(pid))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
+}
+
+/// Parse `/proc/net/tcp6` for ESTABLISHED (`01`) and SYN_SENT (`02`) non-loopback IPv6 sockets.
+pub fn parse_proc_net_tcp6(content: &str) -> Vec<([u8; 16], u16, [u8; 16], u16)> {
+    const LOOPBACK6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let mut out = Vec::new();
+    for line in content.lines().skip(1) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        if parts[3] != "01" && parts[3] != "02" {
+            continue;
+        }
+        let Some((lip_hex, lport_hex)) = parts[1].split_once(':') else { continue };
+        let Some((rip_hex, rport_hex)) = parts[2].split_once(':') else { continue };
+        if lip_hex.len() != 32 || rip_hex.len() != 32 {
+            continue;
+        }
+        let (Ok(lport), Ok(rport)) = (
+            u16::from_str_radix(lport_hex, 16),
+            u16::from_str_radix(rport_hex, 16),
+        ) else {
+            continue;
+        };
+        let (Some(lip), Some(rip)) = (parse_proc_ipv6(lip_hex), parse_proc_ipv6(rip_hex)) else {
+            continue;
+        };
+        if lip == LOOPBACK6 && rip == LOOPBACK6 {
+            continue;
+        }
+        out.push((lip, lport, rip, rport));
+    }
+    out
+}
+
+fn parse_proc_ipv6(hex32: &str) -> Option<[u8; 16]> {
+    let mut bytes = [0u8; 16];
+    for word_idx in 0..4 {
+        let w = u32::from_str_radix(&hex32[word_idx * 8..(word_idx + 1) * 8], 16).ok()?;
+        bytes[word_idx * 4..(word_idx + 1) * 4].copy_from_slice(&w.to_ne_bytes());
+    }
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn partial_cgroup_migration_is_rejected() {
+        let discovered = vec![101, 102, 103];
+        let partial: HashSet<i32> = [101, 103].into_iter().collect();
+        let err = verify_cgroup_membership_set(&discovered, &partial).unwrap_err();
+        assert_eq!(err, vec![102]);
+
+        let complete: HashSet<i32> = [101, 102, 103].into_iter().collect();
+        assert!(verify_cgroup_membership_set(&discovered, &complete).is_ok());
+    }
+
+    #[test]
+    fn parse_proc_net_tcp6_skips_loopback_and_parses_established() {
+        let sample = "\
+  sl  local_address                         remote_address                        st
+   0: 00000000000000000000000001000000:1F90 00000000000000000000000001000000:C350 01
+   1: 000080FE000000000000000001000000:1F90 000080FE000000000000000002000000:01BB 01
+   2: 000080FE000000000000000001000000:1F90 000080FE000000000000000002000000:01BB 0A
+";
+        let parsed = parse_proc_net_tcp6(sample);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].1, 0x1F90);
+        assert_eq!(parsed[0].3, 0x01BB);
     }
 }
