@@ -9,12 +9,12 @@ All measurements below were captured live on **Virtax `0.1.28`** running on a si
 | Criterion | Test | Baseline (No Cordon) | With Cordon | Proof Command |
 | :--- | :--- | :--- | :--- | :--- |
 | **AC1** | Live secp256k1 ECDSA fork exploit (Rust `ChaCha12` userspace CSPRNG) | **Private key `d` recovered live** (`nonce_reused: true`, `pubkey_verified: true`, `d = d38bd78d...acc27cb`) | **`0/10` nonce collisions**, `nonce_reused: false`, key recovery fails | `scripts/burst1-run.sh` + `scripts/burst2-bench.sh` |
-| **AC2** | Real runtime Fork-PRNG collision matrix on Virtax `Point` forks | Node `v20.15.1` `Math.random`, `crypto.randomBytes(16)`, `crypto.randomUUID()` **all collide 100%**; Python `random` collides | Documented below; Cordon `SIGHUP` resets userspace PRNGs on `HOOK_AFTER_START_FROM_POINT` | `scripts/burst1-part2.sh` |
+| **AC2** | Real runtime Fork-PRNG collision matrix on Virtax `Point` forks | Node `v20.15.1` `Math.random`, `crypto.randomBytes(16)`, `crypto.randomUUID()` **all collide 100%** (3/3 naive forks); Python `random` collides | `LD_PRELOAD=/usr/local/lib/libcordon_reseed.so` fixes Node `v20.15.1` `crypto.randomBytes`/`randomUUID` (**`0/15` collisions** across 5 forks × 3 draws; `/proc/1/maps` verified); non-OpenSSL PRNGs require cooperative `SIGHUP` | `scripts/burst1-part2.sh` + `evidence/t8-2-nodejs-reseed.log` |
 | **AC3** | Host-verified quarantine + post-fork hygiene (`cgroup2` freeze → hygiene → `Hosted/Call` `/v1/attest` → thaw) | Clones inherit identical `/etc/machine-id` & run immediately | `freeze_mode: "cgroup2"`, distinct 128-bit `/etc/machine-id`, `hygiene_ms = 6 ms`, `423 Locked` pre-attest; live `Hosted/Call` Inspect verification (`STANDBY`), spoofed attest rejected (`400` bad format, `403` hash mismatch) | `scripts/burst1-part2.sh` + `scripts/live-1000-fence.sh` |
 | **AC4** | Linearizable fencing (`STANDBY` → `promote()` → `FENCED`) | Split-brain: both parent & child write concurrently | Live Virtax **1,000-req concurrent cross-VM race** (`500` parent + `500` child across mid-race `promote()`): parent `500× 409`, child `500× 200`, **`stale_writes_accepted = 0`**, **`ledger_stale_rejections = 0`**; plus 1,000-req local mock-worker + crash harness (`stale_writes_accepted = 0`) | `scripts/live-1000-fence.sh` + `cordon-bench fence --local` |
 | **AC5** | Crash safety (`SIGKILL` `cordon-host` PID `21357` → auto-restart PID `22827`) | In-memory authority loses fencing state on crash | SQLite WAL in `$VIRTAX_DATA`: parent replay remains **`409`**, child remains **`200`** | `scripts/burst2-bench.sh` |
 | **AC6** | Network boundary (positive control vs `--egress eth0=none`) | Direct upstream bypass possible (`5/5` on positive control) | Positive control (`eth0=all`): **`5/5`** direct; Cordon VM (`eth0=none`): **`0/5`** direct, **`100%`** via `169.254.169.250` | `scripts/burst1-part2.sh` |
-| **AC7** | Secret non-possession scan (`/proc/<pid>/environ` + `/proc/<pid>/mem`, excluding scanner PID) | `baseline_env_hits = 1` (secret exposed in guest RAM/env) | **`cordon_guest_env_hits = 0`, `cordon_guest_ram_hits = 0`** | `scripts/verify-ac7-ac8.sh` |
+| **AC7** | Secret non-possession scan (guest `/proc/<pid>/{environ,mem}` + host `/var/lib/virtax/pool.img`) | `baseline_env_hits = 1`; **`260` hits** in host `/var/lib/virtax/pool.img` baseline Point (`pnt_79d55e8682d7bc660fd0`) | **`cordon_guest_env_hits = 0`, `cordon_guest_ram_hits = 0`, `cordon_host_pool_img_hits = 0`** across full `30,064,771,072`-byte scan (`pnt_a1a823b1f0b4c2575266`) | `scripts/verify-ac7-ac8.sh` + `evidence/t8-3-host-point-scan.log` |
 | **AC8** | Zombie keep-alive socket recovery after fork | **`3,006.18 ms`** (`TimeoutError` on stale pre-fork socket) | **`1.67 ms`** (`0` timeouts — **1,800× faster** via `SIGHUP` pool reset) | `scripts/verify-ac7-ac8.sh` |
 
 ---
@@ -72,3 +72,23 @@ FENCE BENCHMARK PASS: total_requests=1000 accepted_entries=502 parent_ok=1 paren
 
 ## 4. Notable Virtax Kernel Finding (Documented in `DECISIONS.md` D14)
 During live verification on Virtax `0.1.28`, `ss -K` (`NETLINK_SOCK_DIAG` / `SOCK_DESTROY`) inside the guest returned `RTNETLINK answers: Invalid argument`, indicating Virtax's custom guest kernel does not enable `CONFIG_INET_DIAG_DESTROY`. `cordon-agent` therefore implements both Netlink `SOCK_DESTROY` (for custom kernels that enable it) and deterministic `SIGHUP` signaling on `HOOK_AFTER_START_FROM_POINT`, which reduced post-fork keep-alive request latency from **`3,006.18 ms` (`TimeoutError`)** to **`1.67 ms`** (**1,800× speedup**).
+
+---
+
+## 5. Release-Candidate Live Evidence (T8.2 & T8.3 on Commit `82a375c`)
+
+### 5.1 T8.2 — Live Node.js `v20.15.1` `LD_PRELOAD` OpenSSL 3 Interposer ([`evidence/t8-2-nodejs-reseed.log`](evidence/t8-2-nodejs-reseed.log), [`evidence/t8-2-nodejs-reseed.json`](evidence/t8-2-nodejs-reseed.json))
+- **Runtime:** Alpine `nodejs 20.15.1-r0` dynamically linked against `/lib/libcrypto.so.3` (`ldd /usr/bin/node`).
+- **Naive control (3 independent Virtax forks from `pnt_410d284f19ba8e0aba97`, no `LD_PRELOAD`):** `1/3` unique `crypto.randomBytes(16)` and `1/3` unique `crypto.randomUUID()` (100% collision reproduced).
+- **Cordon `LD_PRELOAD=/usr/local/lib/libcordon_reseed.so` (5 independent Virtax forks × 3 sequential HTTP draws from `pnt_ff21dc556cca50162b5a`):**
+  - `/proc/1/maps` confirms `/usr/local/lib/libcordon_reseed.so` mapped in `pid 1` in all 5 child VMs.
+  - `Math.random()` returned `1/5` unique (`0.20382686280472417` in all 5 forks), confirming all 5 resumed from the identical V8 heap snapshot.
+  - `crypto.randomBytes(16)`: **`5/5` unique** on first draw, **`15/15` unique** across all draws (valid 32-hex).
+  - `crypto.randomUUID()`: **`5/5` unique** on first draw, **`15/15` unique** across all draws (valid RFC 4122 UUIDv4).
+
+### 5.2 T8.3 — Live Host `/var/lib/virtax/pool.img` Point Storage Scan ([`evidence/t8-3-host-point-scan.log`](evidence/t8-3-host-point-scan.log), [`evidence/t8-3-host-point-scan.json`](evidence/t8-3-host-point-scan.json))
+- **Target:** `/var/lib/virtax/pool.img` (`30,064,771,072` bytes sparse, `2.2 GiB` allocated, `mode 600`, `root:root`; `/var/lib/virtax/storage/memory` verified empty at `4.0K`).
+- **Scanner:** Constant-memory 8 MiB chunked streaming binary scanner with overlap, asserting `bytes_scanned == st_size` (`30,064,771,072`) to prevent silent OOM truncation (note: GNU `grep -a` hit OOM `rc=137` on the 28 GiB sparse image).
+- **Pre-capture scan:** `complete_scan = true` (`34.405 s`), `baseline_hits = 0`, `cordon_hits = 0`.
+- **Positive control (`pnt_79d55e8682d7bc660fd0` from baseline VM holding 42-byte sentinel):** **`260` hits** detected at exact byte offsets (`7616409901`, `7622984728`, `7623073848`, ...).
+- **Cordon-protected Point (`pnt_a1a823b1f0b4c2575266` from `--egress eth0=none --service cordon-agent` VM after live `HTTP 200` secret-injected proxy write):** **`0` hits** across all `30,064,771,072` bytes (`complete_scan = true`, `30.484 s`, single pass alongside the 260-hit positive control). Host control-plane secret stores (`/var/lib/virtax/control`, `sentinel-cordon.txt`) are outside scan scope.

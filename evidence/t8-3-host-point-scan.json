@@ -1,0 +1,54 @@
+{
+  "commit_sha": "82a375c38c40f20f08c7f43ed9cbadf8288756fa",
+  "scan_target": {
+    "path": "/var/lib/virtax/pool.img",
+    "size_bytes": 30064771072,
+    "mode": "600",
+    "owner": "root:root",
+    "scanner": "streaming 8-MiB chunked Python binary scanner with overlap (exact bytes_scanned == st_size verification)",
+    "excluded_host_paths": [
+      "/var/lib/virtax/control",
+      "/home/ubuntu/virtax-one/sentinel-cordon.txt"
+    ]
+  },
+  "pre_capture_scan": {
+    "bytes_scanned": 30064771072,
+    "complete_scan": true,
+    "elapsed_seconds": 34.405,
+    "baseline_hits": 0,
+    "cordon_hits": 0
+  },
+  "post_capture_scan": {
+    "bytes_scanned": 30064771072,
+    "complete_scan": true,
+    "elapsed_seconds": 30.484,
+    "positive_control_baseline_point": {
+      "point_id": "pnt_79d55e8682d7bc660fd0",
+      "sentinel_length_bytes": 42,
+      "sentinel_sha256_prefix": "42b2a1792612ffa3",
+      "hits": 260,
+      "sample_byte_offsets": [
+        7616409901,
+        7622984728,
+        7623073848,
+        7623073890,
+        7623073932,
+        7623073974,
+        7623074016,
+        7623074058,
+        7623074100,
+        7623074142
+      ],
+      "passed": true
+    },
+    "cordon_protected_point": {
+      "point_id": "pnt_a1a823b1f0b4c2575266",
+      "live_proxy_write_http_status": 200,
+      "sentinel_length_bytes": 52,
+      "sentinel_sha256_prefix": "8b302513e805a2d5",
+      "hits": 0,
+      "sample_byte_offsets": [],
+      "passed": true
+    }
+  }
+}

@@ -1,0 +1,103 @@
+================================================================
+CORDON T8.3 — Live Host pool.img Point-File Secret Verification
+timestamp_utc=2026-12-31T03:29:12Z
+commit_sha=82a375c38c40f20f08c7f43ed9cbadf8288756fa
+kernel=Linux ip-172-31-23-68 7.0.0-1021-aws #22-Ubuntu SMP PREEMPT Wed Dec  2 13:39:49 UTC 2026 x86_64 GNU/Linux
+================================================================
+--- [1/5] Inspecting host Virtax storage layout (/var/lib/virtax) ---
+total 2213260
+drwx--x--x  8 root root        4096 Dec 30 23:29 .
+drwxr-xr-x 53 root root        4096 Dec 30 21:02 ..
+drwx------  4 root root        4096 Dec 30 21:02 control
+drwx------  4 root root        4096 Dec 30 21:03 ingress
+-rw-------  1 root root        2953 Dec 30 21:02 installed-guest-version
+-rw-------  1 root root         513 Dec 30 21:02 installed-server-version-control
+-rw-------  1 root root         324 Dec 30 21:03 installed-server-version-ingress
+-rw-------  1 root root         619 Dec 30 21:02 installed-server-version-worker
+-rw-------  1 root root 30064771072 Dec 31 03:26 pool.img
+drwx--x--x  5 root root        4096 Dec 30 21:08 services
+-rw-------  1 root root         130 Dec 30 21:02 single-node.applied
+drwx------  4 root root        4096 Dec 30 21:02 storage
+drwx------  4 root root        4096 Dec 30 23:29 vmm-assets
+drwx------  5 root root        4096 Dec 31 03:26 worker
+2.2G	/var/lib/virtax/pool.img
+4.0K	/var/lib/virtax/storage/memory
+2.4M	/var/lib/virtax/worker
+scan_target=/var/lib/virtax/pool.img
+pool_size_bytes=30064771072 pool_mode=600 pool_owner=root:root
+baseline_sentinel_len=42 sha256_prefix=42b2a1792612ffa3
+cordon_sentinel_len=52 sha256_prefix=8b302513e805a2d5
+Using base workload disk: dsk_3800f17711edc878fd5a
+Using Virtax network: net_d744a00bea998e9d9270
+--- [2/5] Pre-capture scan of /var/lib/virtax/pool.img (full 30064771072 bytes) ---
+pre_scan={"path": "/var/lib/virtax/pool.img", "expected_size_bytes": 30064771072, "bytes_scanned": 30064771072, "complete_scan": true, "elapsed_seconds": 34.405, "results": {"baseline": {"hits": 0, "sample_offsets": []}, "cordon": {"hits": 0, "sample_offsets": []}}}
+--- [3/5] POSITIVE CONTROL: Boot baseline VM holding SENTINEL_BASELINE in RAM & capture Point ---
+│ Waiting for the disk dsk_1eefcdf013e46c53aac1…
+│ Creating machine mch_0f8c8190039df59e371a
+│ Waiting for the point pnt_79d55e8682d7bc660fd0…
+Captured baseline Point: pnt_79d55e8682d7bc660fd0 from mch_0f8c8190039df59e371a
+--- [4/5] CORDON WORKLOAD: Boot --egress eth0=none + cordon-agent VM, execute live secret-injected write, capture Point ---
+│ Waiting for the disk dsk_782f4155e49d5a5fa443…
+│ Creating machine mch_d6a668f326fc69810b1b
+cordon_proxy_write_response={"seq":1,"workload":"t83-scan-1798687752","machine_id":"mch_d6a668f326fc69810b1b","epoch":1,"req_id":"045dfd36-6f28-4aa4-b05e-3dd2cdcc10ab","payload":"{\"probe\":\"t83-point-scan\",\"ts\":1798687752}"}
+HTTP_STATUS=200
+│ Waiting for the point pnt_a1a823b1f0b4c2575266…
+Captured Cordon Point: pnt_a1a823b1f0b4c2575266 from mch_d6a668f326fc69810b1b
+--- [5/5] Post-capture full binary scan of /var/lib/virtax/pool.img & writing /home/ubuntu/cordon/evidence/t8-3-host-point-scan.json ---
+post_scan={"path": "/var/lib/virtax/pool.img", "expected_size_bytes": 30064771072, "bytes_scanned": 30064771072, "complete_scan": true, "elapsed_seconds": 30.484, "results": {"baseline": {"hits": 260, "sample_offsets": [7616409901, 7622984728, 7623073848, 7623073890, 7623073932, 7623073974, 7623074016, 7623074058, 7623074100, 7623074142]}, "cordon": {"hits": 0, "sample_offsets": []}}}
+{
+  "commit_sha": "82a375c38c40f20f08c7f43ed9cbadf8288756fa",
+  "scan_target": {
+    "path": "/var/lib/virtax/pool.img",
+    "size_bytes": 30064771072,
+    "mode": "600",
+    "owner": "root:root",
+    "scanner": "streaming 8-MiB chunked Python binary scanner with overlap (exact bytes_scanned == st_size verification)",
+    "excluded_host_paths": [
+      "/var/lib/virtax/control",
+      "/home/ubuntu/virtax-one/sentinel-cordon.txt"
+    ]
+  },
+  "pre_capture_scan": {
+    "bytes_scanned": 30064771072,
+    "complete_scan": true,
+    "elapsed_seconds": 34.405,
+    "baseline_hits": 0,
+    "cordon_hits": 0
+  },
+  "post_capture_scan": {
+    "bytes_scanned": 30064771072,
+    "complete_scan": true,
+    "elapsed_seconds": 30.484,
+    "positive_control_baseline_point": {
+      "point_id": "pnt_79d55e8682d7bc660fd0",
+      "sentinel_length_bytes": 42,
+      "sentinel_sha256_prefix": "42b2a1792612ffa3",
+      "hits": 260,
+      "sample_byte_offsets": [
+        7616409901,
+        7622984728,
+        7623073848,
+        7623073890,
+        7623073932,
+        7623073974,
+        7623074016,
+        7623074058,
+        7623074100,
+        7623074142
+      ],
+      "passed": true
+    },
+    "cordon_protected_point": {
+      "point_id": "pnt_a1a823b1f0b4c2575266",
+      "live_proxy_write_http_status": 200,
+      "sentinel_length_bytes": 52,
+      "sentinel_sha256_prefix": "8b302513e805a2d5",
+      "hits": 0,
+      "sample_byte_offsets": [],
+      "passed": true
+    }
+  }
+}
+T8.3_LIVE_VERIFICATION_PASSED
+--- Cleaning up T8.3 VMs & scanner ---

@@ -1,0 +1,224 @@
+{
+  "commit_sha": "82a375c38c40f20f08c7f43ed9cbadf8288756fa",
+  "node_version": "v20.15.1",
+  "naive_control": {
+    "forks": 3,
+    "unique_crypto_random_bytes": 1,
+    "unique_uuid_v4": 1,
+    "unique_math_random": 1,
+    "reproduced_collision": true,
+    "samples": [
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.1302592881167539",
+        "crypto_random_bytes": "d1256c454fa5c28411ce0adaf147af22",
+        "uuid_v4": "b0301bd6-996e-4123-9d72-fe678e1e2960"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.1302592881167539",
+        "crypto_random_bytes": "d1256c454fa5c28411ce0adaf147af22",
+        "uuid_v4": "b0301bd6-996e-4123-9d72-fe678e1e2960"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.1302592881167539",
+        "crypto_random_bytes": "d1256c454fa5c28411ce0adaf147af22",
+        "uuid_v4": "b0301bd6-996e-4123-9d72-fe678e1e2960"
+      }
+    ]
+  },
+  "cordon_ld_preload": {
+    "forks": 5,
+    "draws_per_fork": 3,
+    "total_draws": 15,
+    "interposer_mapped_in_all_children": true,
+    "child_proc_maps": [
+      "7f623d86a000-7f623d86b000 r--p 00000000 fd:00 37                         /usr/local/lib/libcordon_reseed.so",
+      "7f623d86a000-7f623d86b000 r--p 00000000 fd:00 37                         /usr/local/lib/libcordon_reseed.so",
+      "7f623d86a000-7f623d86b000 r--p 00000000 fd:00 37                         /usr/local/lib/libcordon_reseed.so",
+      "7f623d86a000-7f623d86b000 r--p 00000000 fd:00 37                         /usr/local/lib/libcordon_reseed.so",
+      "7f623d86a000-7f623d86b000 r--p 00000000 fd:00 37                         /usr/local/lib/libcordon_reseed.so"
+    ],
+    "first_draw_unique_crypto_random_bytes": 5,
+    "first_draw_unique_uuid_v4": 5,
+    "first_draw_unique_math_random": 1,
+    "all_draws_unique_crypto_random_bytes": 15,
+    "all_draws_unique_uuid_v4": 15,
+    "all_outputs_valid_format": true,
+    "zero_crypto_collisions": true,
+    "samples": [
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.20382686280472417",
+        "crypto_random_bytes": "289ae187e17279a525d17ab372f0e42f",
+        "uuid_v4": "9c1c9e58-47ac-4bb3-9ebd-2b1caf73ff2e",
+        "fork": 1,
+        "draw": 1,
+        "machine_id": "mch_c98f332e1bd3ef5cdf79"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.09089631503078976",
+        "crypto_random_bytes": "8f8fd01d4d234549181632d2e3791451",
+        "uuid_v4": "e2273eee-7808-490d-a855-e883aa17bd84",
+        "fork": 1,
+        "draw": 2,
+        "machine_id": "mch_c98f332e1bd3ef5cdf79"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.035235186304317434",
+        "crypto_random_bytes": "94429bf1c9a8f7b8c4cb27d4e098d906",
+        "uuid_v4": "e9f2fc96-b266-4364-a6ed-a3c9c7f01b53",
+        "fork": 1,
+        "draw": 3,
+        "machine_id": "mch_c98f332e1bd3ef5cdf79"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.20382686280472417",
+        "crypto_random_bytes": "613552daf6e5822af5afb41a9240ca96",
+        "uuid_v4": "450d427f-c201-4a18-8a1d-ba6cd0691b4a",
+        "fork": 2,
+        "draw": 1,
+        "machine_id": "mch_1a155387495ced3609ec"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.09089631503078976",
+        "crypto_random_bytes": "472b9e41608fdc293e379f60a90d020d",
+        "uuid_v4": "c410cf5d-d6cc-40ef-b5c0-ba25a20380ab",
+        "fork": 2,
+        "draw": 2,
+        "machine_id": "mch_1a155387495ced3609ec"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.035235186304317434",
+        "crypto_random_bytes": "2b7a587b353cd80b19acddc0bec811a3",
+        "uuid_v4": "9714d279-d8df-4ea4-bc74-e3fe71a0388f",
+        "fork": 2,
+        "draw": 3,
+        "machine_id": "mch_1a155387495ced3609ec"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.20382686280472417",
+        "crypto_random_bytes": "d6cd3f189945616260a7bde6c348d49b",
+        "uuid_v4": "a86bf282-99be-408c-ae1a-3123d57ae75a",
+        "fork": 3,
+        "draw": 1,
+        "machine_id": "mch_f1dbc070a0a6486b6e9d"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.09089631503078976",
+        "crypto_random_bytes": "5f9517c41c0425b837d27ba6a386091c",
+        "uuid_v4": "c39fa589-290d-4b58-a07b-1e678d1d9802",
+        "fork": 3,
+        "draw": 2,
+        "machine_id": "mch_f1dbc070a0a6486b6e9d"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.035235186304317434",
+        "crypto_random_bytes": "3c00d086afa63d6b3fd388ca10b400f9",
+        "uuid_v4": "0593596f-d212-41bf-951b-b4b342aa1662",
+        "fork": 3,
+        "draw": 3,
+        "machine_id": "mch_f1dbc070a0a6486b6e9d"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.20382686280472417",
+        "crypto_random_bytes": "355f5f9e8f22c6bcaee08453da05a68f",
+        "uuid_v4": "152c0feb-9ede-4ebd-8e59-909055a42414",
+        "fork": 4,
+        "draw": 1,
+        "machine_id": "mch_1e12c9522ac4e6a10cf3"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.09089631503078976",
+        "crypto_random_bytes": "2ca30af587a28381b57233a94bb07465",
+        "uuid_v4": "3ae4a60e-4b4c-43ab-838a-58e7f5d58953",
+        "fork": 4,
+        "draw": 2,
+        "machine_id": "mch_1e12c9522ac4e6a10cf3"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.035235186304317434",
+        "crypto_random_bytes": "6b5a1b88bbdcb72bcf6dae16f014f132",
+        "uuid_v4": "0c198da0-da61-4026-9c37-52d5e81b36fb",
+        "fork": 4,
+        "draw": 3,
+        "machine_id": "mch_1e12c9522ac4e6a10cf3"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.20382686280472417",
+        "crypto_random_bytes": "91ccb003f4a8755e004c66454f6b5b7c",
+        "uuid_v4": "7523fafd-65f8-4047-8e24-312beb0f7edb",
+        "fork": 5,
+        "draw": 1,
+        "machine_id": "mch_9c390c7f5298de59aab3"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.09089631503078976",
+        "crypto_random_bytes": "2c8ca11483540348c52a008ff23aed81",
+        "uuid_v4": "3eb29d09-cd09-4f01-9bcd-da638318868d",
+        "fork": 5,
+        "draw": 2,
+        "machine_id": "mch_9c390c7f5298de59aab3"
+      },
+      {
+        "runtime": "node",
+        "version": "v20.15.1",
+        "pid": 1,
+        "math_random": "0.035235186304317434",
+        "crypto_random_bytes": "4b95d58016ac8dcd1fc8a3501b071eb4",
+        "uuid_v4": "1f8add15-a3e2-4c02-95fd-3b6bbf772701",
+        "fork": 5,
+        "draw": 3,
+        "machine_id": "mch_9c390c7f5298de59aab3"
+      }
+    ]
+  }
+}
