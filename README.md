@@ -14,9 +14,9 @@
 
   <p>
     <a href="#live-proof-summary">Live Proof</a> ·
-    <a href="#how-it-works">Architecture</a> ·
+    <a href="docs/ARCHITECTURE.md">Architecture</a> ·
+    <a href="docs/VIRTAX_FINDINGS.md">Virtax Findings</a> ·
     <a href="#verify-locally-60-seconds-0">Verify Locally (60s)</a> ·
-    <a href="#reproduce-live-on-virtax-0128">Run Live on Virtax</a> ·
     <a href="BENCHMARKS.md">Benchmarks &amp; Raw Logs</a>
   </p>
 
