@@ -498,6 +498,50 @@ impl Store {
         })
     }
 
+    /// Resolve which workloads are actually descended from `point_id`, returning sorted
+    /// `(workload_id, active_epoch_if_active_machine_is_affected)` pairs so `revoke_point`
+    /// never locks or cancels unrelated workloads (nor an unaffected active parent).
+    pub fn affected_active_epochs_for_point(&self, point_id: &str) -> Result<Vec<(String, Option<u64>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut points_seen = HashSet::new();
+        let mut machines_seen = HashSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(point_id.to_owned());
+
+        while let Some(pt) = queue.pop_front() {
+            if !points_seen.insert(pt.clone()) {
+                continue;
+            }
+            let mut stmt = conn.prepare("SELECT machine_id FROM incarnations WHERE from_point = ?1")?;
+            let rows = stmt.query_map(params![pt], |r| r.get::<_, String>(0))?;
+            let children: Vec<String> = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for m in children {
+                if machines_seen.insert(m.clone()) {
+                    let mut pstmt = conn.prepare("SELECT point_id FROM point_lineage WHERE source_machine_id = ?1")?;
+                    let prows = pstmt.query_map(params![m], |r| r.get::<_, String>(0))?;
+                    for child_pt in prows {
+                        queue.push_back(child_pt?);
+                    }
+                }
+            }
+        }
+
+        let snap = self.snapshot();
+        let mut affected: HashMap<String, Option<u64>> = HashMap::new();
+        for mid in &machines_seen {
+            if let Some(inc) = snap.incarnations.get(mid) {
+                let entry = affected.entry(inc.workload_id.clone()).or_insert(None);
+                if inc.state == IncarnationState::Active && inc.epoch > 0 {
+                    *entry = Some(inc.epoch);
+                }
+            }
+        }
+        let mut out: Vec<(String, Option<u64>)> = affected.into_iter().collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
     /// Permanently revoke a Point and all existing (multi-generation) + future descendants forked from it.
     pub fn revoke_point(&self, point_id: &str) -> std::result::Result<RevokeResult, StoreError> {
         let mut conn = self.conn.lock().unwrap();

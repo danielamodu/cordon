@@ -105,21 +105,19 @@ impl HostApp {
         map.entry(key).or_default().cancel();
     }
 
+    fn reset_epoch_token(&self, workload_id: &str, epoch: u64) {
+        // Restore a fresh token if a validated transition unexpectedly errored before committing,
+        // so a failed promotion can never poison an active workload.
+        let mut map = self.epoch_tokens.write().unwrap();
+        map.remove(&(workload_id.to_owned(), epoch));
+    }
+
     fn prune_epoch_tokens(&self, workload_id: &str, active_epoch: u64) {
         // Retain `active_epoch` and `active_epoch - 1` (cancelled) while pruning older epochs
         // so `epoch_tokens` stays O(workloads) rather than growing monotonically forever.
         let keep_floor = active_epoch.saturating_sub(1);
         let mut map = self.epoch_tokens.write().unwrap();
         map.retain(|(w, ep), _| w != workload_id || *ep >= keep_floor);
-    }
-
-    fn cancel_workload_all(&self, workload_id: &str) {
-        let map = self.epoch_tokens.read().unwrap();
-        for ((w, _), tok) in map.iter() {
-            if w == workload_id {
-                tok.cancel();
-            }
-        }
     }
 
     async fn verify_attest_via_guest_call(
@@ -391,11 +389,48 @@ impl HostApp {
             }
         }
 
-        // Fast-path rejection BEFORE acquiring workload RwLock (prevents lock contention from fenced parents).
+        // Fast-path rejection BEFORE reading body or acquiring workload RwLock.
         let pre_decision = self.store.authorize_request(&inc.machine_id, route.fenced);
         if let Some(rej) = self.reject_if_denied(&pre_decision, &inc, route_name, &req_id, started) {
             return rej;
         }
+
+        let query = req
+            .uri()
+            .query()
+            .map(|q| format!("?{q}"))
+            .unwrap_or_default();
+        let target_url = format!(
+            "{}{}{}",
+            route.upstream.trim_end_matches('/'),
+            upstream_suffix,
+            query
+        );
+        let method = req.method().clone();
+        let incoming_headers = req.headers().clone();
+
+        // Read and bound the request body with an explicit timeout BEFORE acquiring the workload
+        // RwLock read guard, so a slow/stalled guest body can never starve promote() or revoke()!
+        let body_timeout = Duration::from_millis(self.config.upstream_timeout_ms);
+        let body_bytes = match tokio::time::timeout(
+            body_timeout,
+            read_limited_body(req.into_body(), self.config.max_body_bytes),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(code)) => {
+                return error_response(code, "body-limit", "request body read failed or exceeded limit", false);
+            }
+            Err(_) => {
+                return error_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "body-timeout",
+                    "request body read timed out",
+                    true,
+                );
+            }
+        };
 
         let workload_id = workload_of(&placed);
         let lock = self.workload_lock(&workload_id);
@@ -417,27 +452,6 @@ impl HostApp {
         };
 
         let cancel_tok = self.epoch_token(&workload_id, epoch);
-
-        let query = req
-            .uri()
-            .query()
-            .map(|q| format!("?{q}"))
-            .unwrap_or_default();
-        let target_url = format!(
-            "{}{}{}",
-            route.upstream.trim_end_matches('/'),
-            upstream_suffix,
-            query
-        );
-        let method = req.method().clone();
-        let incoming_headers = req.headers().clone();
-
-        let body_bytes = match read_limited_body(req.into_body(), self.config.max_body_bytes).await {
-            Ok(b) => b,
-            Err(code) => {
-                return error_response(code, "body-limit", "request body read failed or exceeded limit", false);
-            }
-        };
 
         let mut out_req = self.http_client.request(method, &target_url);
 
@@ -725,6 +739,38 @@ impl HostApp {
             let Some(inc) = snap.incarnations.get(&parsed.machine_id).cloned() else {
                 return error_response(StatusCode::NOT_FOUND, "not-found", "machine_id not registered", false);
             };
+            // Pre-validate candidate state BEFORE cancelling the active epoch's token!
+            // Prevents a failed promotion (e.g. QUARANTINED / REVOKED / FENCED candidate)
+            // from poisoning the healthy active parent.
+            match inc.state {
+                crate::store::IncarnationState::Quarantined => {
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        "still-quarantined",
+                        &format!("{} is QUARANTINED", inc.machine_id),
+                        false,
+                    );
+                }
+                crate::store::IncarnationState::Revoked | crate::store::IncarnationState::Fenced => {
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        "terminal-state",
+                        &format!("{} is {}", inc.machine_id, inc.state.as_str()),
+                        false,
+                    );
+                }
+                crate::store::IncarnationState::Active => {
+                    let res = crate::store::PromoteResult {
+                        workload_id: inc.workload_id,
+                        machine_id: inc.machine_id,
+                        new_epoch: inc.epoch,
+                        fenced_machine_id: None,
+                    };
+                    return json_response(StatusCode::OK, &res, false);
+                }
+                crate::store::IncarnationState::Standby => {}
+            }
+
             let old_epoch = snap
                 .workloads
                 .get(&inc.workload_id)
@@ -737,16 +783,20 @@ impl HostApp {
             let drain_ms = self.config.promote_drain_ms;
             let cancel_handle = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(drain_ms)).await;
-                app_clone.cancel_epoch(&wl_for_cancel, old_epoch);
+                if old_epoch > 0 {
+                    app_clone.cancel_epoch(&wl_for_cancel, old_epoch);
+                }
             });
 
             let lock = self.workload_lock(&inc.workload_id);
             let _write_guard = lock.write().await;
             cancel_handle.abort();
-            self.cancel_epoch(&inc.workload_id, old_epoch);
 
             match self.store.promote(&parsed.machine_id) {
                 Ok(res) => {
+                    if old_epoch > 0 {
+                        self.cancel_epoch(&inc.workload_id, old_epoch);
+                    }
                     self.prune_epoch_tokens(&res.workload_id, res.new_epoch);
                     self.audit.record(AuditEvent {
                         ts_ms: AuditEvent::now_ms(),
@@ -764,15 +814,27 @@ impl HostApp {
                     return json_response(StatusCode::OK, &res, false);
                 }
                 Err(StoreError::StillQuarantined(m)) => {
+                    if old_epoch > 0 {
+                        self.reset_epoch_token(&inc.workload_id, old_epoch);
+                    }
                     return error_response(StatusCode::CONFLICT, "still-quarantined", &format!("{m} is QUARANTINED"), false);
                 }
                 Err(StoreError::TerminalState(m, s)) => {
+                    if old_epoch > 0 {
+                        self.reset_epoch_token(&inc.workload_id, old_epoch);
+                    }
                     return error_response(StatusCode::CONFLICT, "terminal-state", &format!("{m} is {s}"), false);
                 }
                 Err(StoreError::NotFound(m)) => {
+                    if old_epoch > 0 {
+                        self.reset_epoch_token(&inc.workload_id, old_epoch);
+                    }
                     return error_response(StatusCode::NOT_FOUND, "not-found", &m, false);
                 }
                 Err(e) => {
+                    if old_epoch > 0 {
+                        self.reset_epoch_token(&inc.workload_id, old_epoch);
+                    }
                     return error_response(StatusCode::INTERNAL_SERVER_ERROR, "promote-error", &e.to_string(), false);
                 }
             }
@@ -795,8 +857,13 @@ impl HostApp {
 
             if let Some(mid) = parsed.machine_id {
                 let snap = self.store.snapshot();
-                if let Some(inc) = snap.incarnations.get(&mid) {
-                    self.cancel_workload_all(&inc.workload_id);
+                if let Some(inc) = snap.incarnations.get(&mid).cloned() {
+                    // Only cancel the target machine's own active epoch — revoking a STANDBY or
+                    // QUARANTINED child must NEVER disrupt the workload's ACTIVE parent!
+                    let is_active = inc.state == crate::store::IncarnationState::Active && inc.epoch > 0;
+                    if is_active {
+                        self.cancel_epoch(&inc.workload_id, inc.epoch);
+                    }
                     let lock = self.workload_lock(&inc.workload_id);
                     let _wg = lock.write().await;
                     match self.store.revoke_machine(&mid) {
@@ -804,21 +871,29 @@ impl HostApp {
                             self.audit.flush().await;
                             return json_response(StatusCode::OK, &res, false);
                         }
-                        Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "revoke-error", &e.to_string(), false),
+                        Err(e) => {
+                            if is_active {
+                                self.reset_epoch_token(&inc.workload_id, inc.epoch);
+                            }
+                            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "revoke-error", &e.to_string(), false);
+                        }
                     }
                 } else {
                     return error_response(StatusCode::NOT_FOUND, "not-found", "machine_id not found", false);
                 }
             } else if let Some(pid) = parsed.point_id {
-                // Cancel all active tokens AND acquire workload write locks (sorted to prevent deadlock)
-                // so revoke_point enforces the exact same drain barrier as promote()/revoke_machine()!
-                let snap = self.store.snapshot();
-                let mut affected_wls: Vec<String> = snap.workloads.keys().cloned().collect();
-                affected_wls.sort();
-                for wl in &affected_wls {
-                    self.cancel_workload_all(wl);
+                // Resolve ONLY the workloads actually descended from `pid` so revoking a Point
+                // for workload A never locks or cancels unrelated workload B (or unaffected active parents)!
+                let affected = match self.store.affected_active_epochs_for_point(&pid) {
+                    Ok(v) => v,
+                    Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "revoke-error", &e.to_string(), false),
+                };
+                for (wl, active_ep) in &affected {
+                    if let Some(ep) = active_ep {
+                        self.cancel_epoch(wl, *ep);
+                    }
                 }
-                let locks: Vec<_> = affected_wls.iter().map(|wl| self.workload_lock(wl)).collect();
+                let locks: Vec<_> = affected.iter().map(|(wl, _)| self.workload_lock(wl)).collect();
                 let mut guards = Vec::with_capacity(locks.len());
                 for l in &locks {
                     guards.push(l.write().await);
@@ -829,7 +904,14 @@ impl HostApp {
                         self.audit.flush().await;
                         return json_response(StatusCode::OK, &res, false);
                     }
-                    Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "revoke-error", &e.to_string(), false),
+                    Err(e) => {
+                        for (wl, active_ep) in &affected {
+                            if let Some(ep) = active_ep {
+                                self.reset_epoch_token(wl, *ep);
+                            }
+                        }
+                        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "revoke-error", &e.to_string(), false);
+                    }
                 }
             } else {
                 return error_response(StatusCode::BAD_REQUEST, "missing-target", "provide machine_id or point_id", false);

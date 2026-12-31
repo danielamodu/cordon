@@ -79,6 +79,17 @@ async fn main() -> Result<()> {
         .parse()
         .context("parsing admin_bind")?;
 
+    if !admin_addr.ip().is_loopback() {
+        let token_set = std::env::var("CORDON_ADMIN_TOKEN")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        if !token_set {
+            anyhow::bail!(
+                "refusing to bind non-loopback admin plane ({admin_addr}) without CORDON_ADMIN_TOKEN"
+            );
+        }
+    }
+
     let app = HostApp::new(store, cfg, worker, audit, args.allow_test_peer_header)?;
 
     let data_addr = SocketAddr::new(args.listen, args.port);
