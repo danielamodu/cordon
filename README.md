@@ -23,7 +23,7 @@
   <p>
     <img src="https://img.shields.io/badge/rust-1.80%2B-orange?style=flat-square" alt="Rust" />
     <img src="https://img.shields.io/badge/virtax-0.1.28%20live%20verified-2ea043?style=flat-square" alt="Virtax 0.1.28" />
-    <img src="https://img.shields.io/badge/tests-16%2F16%20passing-2ea043?style=flat-square" alt="Tests Passing" />
+    <img src="https://img.shields.io/badge/tests-17%2F17%20passing-2ea043?style=flat-square" alt="Tests Passing" />
     <img src="https://img.shields.io/badge/stale%20writes-0%20%2F%201%2C000-0969da?style=flat-square" alt="0 Stale Writes" />
     <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License Apache-2.0" />
   </p>
@@ -132,10 +132,10 @@ No Virtax cluster, Linux host, or AWS account required — runs on **Linux, macO
 git clone https://github.com/danielamodu/cordon.git
 cd cordon
 
-# 1. Run all 16 unit + integration tests
+# 1. Run all 17 unit + integration tests
 #    (MockHosted WhoIs, Hosted/Call spoof rejection, P1/P2 isolation regressions,
-#     late point lineage, audit failure retention, hung-upstream drain barrier,
-#     parent-only watchdog, mid-freeze PID sweep, ECDSA key recovery)
+#     downstream /fence paused-write rejection, late point lineage, audit failure retention,
+#     hung-upstream drain barrier, parent-only watchdog, mid-freeze PID sweep, ECDSA recovery)
 cargo test --workspace
 
 # 2. Run zero-warning clippy check
@@ -147,7 +147,7 @@ cargo run -p cordon-bench -- fence --local --requests 1000
 
 **Expected output:**
 ```text
-test result: ok. 16 passed; 0 failed (across all workspace crates)
+test result: ok. 17 passed; 0 failed (across all workspace crates)
 FENCE BENCHMARK PASS: total_requests=1000 accepted_entries=502 parent_ok=1 parent_fenced=499 child_standby=0 child_ok=500 crash_replay_status=409 late_fork_revoked_status=403 ledger_stale_rejections=0 stale_writes_accepted=0
 ```
 
@@ -217,7 +217,7 @@ PRIVATE_IP=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") pr
 - **Single-worker authority:** `cordon-host` persists fencing state in local `$VIRTAX_DATA` SQLite WAL (designed for single-worker clusters). Multi-worker deployment requires replicating `workloads` / `revoked_points` via Raft or a shared store.
 - **HTTP/TLS proxy in v1:** Cordon proxies HTTP/1.1 with host-originated `rustls` TLS; wire-protocol database auth proxying (e.g. Postgres SCRAM-SHA-256) is intentionally out of scope for v1.
 - **Cooperative PRNG/pool reset:** Virtax's stock guest kernel omits `CONFIG_INET_DIAG_DESTROY` (`ss -K` returns `EINVAL`), and userspace DRBGs cannot be mutated safely out-of-band without runtime cooperation. Workloads must handle `SIGHUP` (standard reload convention) or run under a supervisor recycled on `SIGHUP`.
-- **Downstream fencing boundary:** Cordon's `RwLock` + `CancellationToken` guarantees no stale request is forwarded *after* promotion and aborts in-flight proxy I/O. End-to-end linearizability against writes already received by an upstream service before cancellation requires the upstream service itself to validate monotonic `X-Cordon-Epoch` (as `upstream-ledger` does).
+- **Downstream fencing boundary:** Cordon's `RwLock` + `CancellationToken` guarantees no stale request is forwarded *after* promotion and aborts in-flight proxy I/O. For epoch-aware upstreams (like `upstream-ledger`), configuring `fence_url` pushes the new epoch directly on `promote()` so even already-received paused upstream writes are rejected (`409 monotonic-epoch-violation`). Arbitrary third-party APIs that ignore `X-Cordon-Epoch` receive proxy-boundary fencing only.
 - **Secret non-possession scope:** Upstream credentials are never delivered to guest workloads and scan at `0` hits in guest `/proc/<pid>/{environ,mem}`, assuming the application does not receive credentials through another out-of-band channel.
 
 <br />

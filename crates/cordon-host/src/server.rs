@@ -112,6 +112,29 @@ impl HostApp {
         map.remove(&(workload_id.to_owned(), epoch));
     }
 
+    async fn notify_downstream_fence(&self, workload_id: &str, new_epoch: u64) {
+        for route in self.config.routes.values() {
+            if !route.fenced {
+                continue;
+            }
+            let Some(fence_url) = &route.fence_url else {
+                continue;
+            };
+            let mut req = self
+                .http_client
+                .post(fence_url)
+                .header("x-cordon-workload", workload_id)
+                .header("x-cordon-epoch", new_epoch.to_string());
+            if let (Some(hdr), Some(env_name)) = (&route.secret_header, &route.secret_env) {
+                if let Ok(secret) = std::env::var(env_name) {
+                    let prefix = route.secret_prefix.as_deref().unwrap_or("");
+                    req = req.header(hdr, format!("{prefix}{secret}"));
+                }
+            }
+            let _ = req.send().await;
+        }
+    }
+
     fn prune_epoch_tokens(&self, workload_id: &str, active_epoch: u64) {
         // Retain `active_epoch` and `active_epoch - 1` (cancelled) while pruning older epochs
         // so `epoch_tokens` stays O(workloads) rather than growing monotonically forever.
@@ -338,6 +361,9 @@ impl HostApp {
                         }
                     }
                     drop(auto_promote_guard);
+                    if auto_promote_wl.is_some() && inc.epoch > auto_promote_old_ep {
+                        self.notify_downstream_fence(&inc.workload_id, inc.epoch).await;
+                    }
                     if inc.epoch > 0 {
                         self.prune_epoch_tokens(&inc.workload_id, inc.epoch);
                     }
@@ -852,6 +878,7 @@ impl HostApp {
                         self.cancel_epoch(&inc.workload_id, old_epoch);
                     }
                     self.prune_epoch_tokens(&res.workload_id, res.new_epoch);
+                    self.notify_downstream_fence(&res.workload_id, res.new_epoch).await;
                     self.audit.record(AuditEvent {
                         ts_ms: AuditEvent::now_ms(),
                         req_id: uuid::Uuid::new_v4().to_string(),

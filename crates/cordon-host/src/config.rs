@@ -76,6 +76,11 @@ pub struct RouteConfig {
     pub secret_prefix: Option<String>,
     /// Optional label requirement: `labels[key] == value`.
     pub require_label: Option<HashMap<String, String>>,
+    /// Optional downstream fence notification endpoint (e.g. `https://ledger/fence`).
+    /// When set, `cordon-host` pushes `(X-Cordon-Workload, X-Cordon-Epoch)` on every promotion
+    /// before returning 200 OK so even already-received slow upstream writes are rejected.
+    #[serde(default)]
+    pub fence_url: Option<String>,
 }
 
 fn default_true() -> bool {

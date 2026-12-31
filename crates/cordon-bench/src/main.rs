@@ -155,6 +155,7 @@ async fn run_local_fence(total_requests: usize) -> Result<()> {
             secret_env: Some(secret_env.to_owned()),
             secret_prefix: Some("Bearer ".to_owned()),
             require_label: None,
+            fence_url: Some(format!("http://127.0.0.1:{ledger_port}/fence")),
         },
     );
     let cfg = HostConfig {

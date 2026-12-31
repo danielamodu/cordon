@@ -137,6 +137,43 @@ async fn handle(
         return json_resp(StatusCode::OK, &*st);
     }
 
+    if method == Method::POST && path == "/fence" {
+        let auth = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if auth != expected_auth {
+            state.lock().unwrap().auth_rejections += 1;
+            return json_resp(
+                StatusCode::UNAUTHORIZED,
+                &serde_json::json!({"error": "invalid-secret"}),
+            );
+        }
+        let workload = req
+            .headers()
+            .get("x-cordon-workload")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("default")
+            .to_owned();
+        let epoch: u64 = req
+            .headers()
+            .get("x-cordon-epoch")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut st = state.lock().unwrap();
+        let highest = *st.highest_epoch.get(&workload).unwrap_or(&0);
+        if epoch > highest {
+            st.highest_epoch.insert(workload.clone(), epoch);
+        }
+        let effective = *st.highest_epoch.get(&workload).unwrap_or(&0);
+        return json_resp(
+            StatusCode::OK,
+            &serde_json::json!({"ok": true, "workload": workload, "highest_epoch": effective}),
+        );
+    }
+
     if method == Method::POST && path == "/write" {
         let auth = req
             .headers()

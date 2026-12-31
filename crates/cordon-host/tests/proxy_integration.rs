@@ -133,6 +133,7 @@ async fn proxy_integration_enforces_quarantine_standby_fencing_and_secret_inject
             secret_env: Some(secret_env.to_owned()),
             secret_prefix: Some("Bearer ".to_owned()),
             require_label: None,
+            fence_url: None,
         },
     );
     let cfg = HostConfig {
@@ -323,6 +324,7 @@ async fn proxy_regression_autopromote_terminal_failure_and_concurrent_point_revo
             secret_env: None,
             secret_prefix: None,
             require_label: None,
+            fence_url: None,
         },
     );
 
@@ -533,6 +535,7 @@ async fn proxy_integration_hung_upstream_does_not_deadlock_promote() {
             secret_env: None,
             secret_prefix: None,
             require_label: None,
+            fence_url: None,
         },
     );
     let cfg = HostConfig {
@@ -637,6 +640,7 @@ async fn proxy_regression_p1_isolation_failed_promote_standby_revoke_point_revok
             secret_env: None,
             secret_prefix: None,
             require_label: None,
+            fence_url: None,
         },
     );
 
@@ -853,6 +857,259 @@ async fn proxy_regression_p1_isolation_failed_promote_standby_revoke_point_revok
         t0.elapsed()
     );
     drop(slow_sock);
+
+    data_handle.abort();
+    admin_handle.abort();
+    worker_handle.abort();
+    upstream_handle.abort();
+}
+
+#[tokio::test]
+async fn proxy_regression_downstream_fence_rejects_already_received_paused_stale_write() {
+    let highest_epoch = Arc::new(Mutex::new(0u64));
+    let committed_epochs = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let stale_rejected = Arc::new(Mutex::new(0u64));
+    let req_received = Arc::new(tokio::sync::Notify::new());
+    let resume_commit = Arc::new(tokio::sync::Notify::new());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+
+    let he = Arc::clone(&highest_epoch);
+    let ce = Arc::clone(&committed_epochs);
+    let sr = Arc::clone(&stale_rejected);
+    let rr = Arc::clone(&req_received);
+    let rc = Arc::clone(&resume_commit);
+
+    let upstream_handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let he = Arc::clone(&he);
+            let ce = Arc::clone(&ce);
+            let sr = Arc::clone(&sr);
+            let rr = Arc::clone(&rr);
+            let rc = Arc::clone(&rc);
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                    let he = Arc::clone(&he);
+                    let ce = Arc::clone(&ce);
+                    let sr = Arc::clone(&sr);
+                    let rr = Arc::clone(&rr);
+                    let rc = Arc::clone(&rc);
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let ep: u64 = req
+                            .headers()
+                            .get("x-cordon-epoch")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        if path == "/fence" {
+                            let mut h = he.lock().unwrap();
+                            if ep > *h {
+                                *h = ep;
+                            }
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(200)
+                                    .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                                    .unwrap(),
+                            );
+                        }
+                        // Simulate an upstream server that spawns/continues processing an already-received
+                        // write even if the proxy cancels the client TCP connection!
+                        if ep == 1 {
+                            rr.notify_one();
+                            let he2 = Arc::clone(&he);
+                            let ce2 = Arc::clone(&ce);
+                            let sr2 = Arc::clone(&sr);
+                            let rc2 = Arc::clone(&rc);
+                            let commit_task = tokio::spawn(async move {
+                                rc2.notified().await;
+                                let mut h = he2.lock().unwrap();
+                                if ep < *h {
+                                    *sr2.lock().unwrap() += 1;
+                                    return false;
+                                }
+                                if ep > *h {
+                                    *h = ep;
+                                }
+                                ce2.lock().unwrap().push(ep);
+                                true
+                            });
+                            let ok = commit_task.await.unwrap_or(false);
+                            let status = if ok { 200 } else { 409 };
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .body(Full::new(Bytes::from_static(br#"{"ok":false}"#)))
+                                    .unwrap(),
+                            );
+                        }
+                        let mut h = he.lock().unwrap();
+                        if ep < *h {
+                            *sr.lock().unwrap() += 1;
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(409)
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"error":"monotonic-epoch-violation"}"#,
+                                    )))
+                                    .unwrap(),
+                            );
+                        }
+                        if ep > *h {
+                            *h = ep;
+                        }
+                        ce.lock().unwrap().push(ep);
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(200)
+                                .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        "ledger".to_owned(),
+        RouteConfig {
+            upstream: format!("http://{upstream_addr}"),
+            fenced: true,
+            secret_header: None,
+            secret_env: None,
+            secret_prefix: None,
+            require_label: None,
+            fence_url: Some(format!("http://{upstream_addr}/fence")),
+        },
+    );
+    let cfg = HostConfig {
+        require_attest: false,
+        verify_guest_call: false,
+        promote_drain_ms: 50,
+        routes,
+        ..Default::default()
+    };
+
+    let make_placed = |id: &str, wl: &str, from: Option<&str>| Placed {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        labels: HashMap::from([("cordon.workload".to_owned(), wl.to_owned())]),
+        from: from.map(ToOwned::to_owned),
+        ..Default::default()
+    };
+
+    let mock_worker = MockHosted::new();
+    mock_worker.register("10.64.8.2", make_placed("mch_f_parent", "wl-fence-push", None));
+    mock_worker.register(
+        "10.64.8.3",
+        make_placed("mch_f_child", "wl-fence-push", Some("pnt_f_1")),
+    );
+    let (worker_addr, worker_handle) = mock_worker.spawn_tcp().await;
+    let ch = connect_worker(&format!("tcp://{worker_addr}")).await.unwrap();
+    let worker_client = HostedClient::new(ch);
+
+    let tmp = std::env::temp_dir().join(format!("cordon-fence-push-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(&tmp.join("cordon.db")).unwrap();
+    let audit = AuditLogger::start(tmp.join("audit.jsonl"));
+    let app = HostApp::new(store, cfg, worker_client, audit, true).unwrap();
+
+    let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data_addr = data_listener.local_addr().unwrap();
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let data_handle = tokio::spawn(app.clone().serve_data(data_listener));
+    let admin_handle = tokio::spawn(app.clone().serve_admin(admin_listener));
+
+    let client = reqwest::Client::new();
+
+    // Register parent (Epoch 1) and attest child (STANDBY).
+    let _ = client
+        .get(format!("http://{data_addr}/v1/whoami"))
+        .header("x-cordon-test-peer", "10.64.8.2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .post(format!("http://{data_addr}/v1/attest"))
+            .header("x-cordon-test-peer", "10.64.8.3")
+            .json(&AttestRequest {
+                new_machine_id_hash: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
+                sockets_destroyed: 0,
+                signaled_pids: vec![],
+                hook_moment: "HOOK_AFTER_START_FROM_POINT".to_owned(),
+                hygiene_ms: 1,
+                freeze_mode: "cgroup2".to_owned(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // 1. Send Epoch-1 write from parent -> arrives at upstream and PAUSES before commit!
+    let paused_parent_write = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .post(format!("http://{data_addr}/proxy/ledger/write"))
+                .header("x-cordon-test-peer", "10.64.8.2")
+                .send()
+                .await
+                .unwrap()
+        }
+    });
+    req_received.notified().await;
+
+    // 2. Promote child to Epoch 2 -> cordon-host pushes Epoch 2 to upstream /fence BEFORE returning 200!
+    assert_eq!(
+        client
+            .post(format!("http://{admin_addr}/admin/promote"))
+            .json(&serde_json::json!({"machine_id": "mch_f_child"}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // 3. Resume the already-received Epoch-1 handler inside the upstream -> MUST be rejected (0 stale commits)!
+    resume_commit.notify_one();
+    let _ = paused_parent_write.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    assert!(
+        committed_epochs.lock().unwrap().is_empty(),
+        "already-received stale Epoch 1 write MUST NOT commit after downstream /fence push!"
+    );
+    assert_eq!(*stale_rejected.lock().unwrap(), 1);
+
+    // 4. Promoted child writes at Epoch 2 -> succeeds!
+    assert_eq!(
+        client
+            .post(format!("http://{data_addr}/proxy/ledger/write"))
+            .header("x-cordon-test-peer", "10.64.8.3")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(*committed_epochs.lock().unwrap(), vec![2]);
 
     data_handle.abort();
     admin_handle.abort();
