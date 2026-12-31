@@ -951,4 +951,117 @@ mod tests {
         assert_eq!(parsed[0].1, 0x1F90);
         assert_eq!(parsed[0].3, 0x01BB);
     }
+
+    /// Real Linux kernel cgroup v2 verification test (requires root + mounted `/sys/fs/cgroup`).
+    /// Run explicitly on a Linux host with:
+    ///   `sudo cargo test -p cordon-agent live_linux_cgroup2_freeze_unfreeze_and_failure_verification -- --ignored --nocapture`
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root privileges on a real Linux cgroup v2 host"]
+    fn live_linux_cgroup2_freeze_unfreeze_and_failure_verification() {
+        use std::fs;
+        use std::process::Command;
+
+        let cg_dir = format!("/sys/fs/cgroup/cordon-live-verify-{}", std::process::id());
+        fs::create_dir_all(&cg_dir).expect("create real cgroup2 test dir");
+
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep workload");
+        let child_pid = child.id() as i32;
+
+        struct RealTestCgroupBackend {
+            dir: String,
+            pid: i32,
+        }
+        impl FreezeBackend for RealTestCgroupBackend {
+            fn discover_pids(&self) -> Vec<i32> {
+                vec![self.pid]
+            }
+            fn ensure_cgroup(&self) -> bool {
+                Path::new(&format!("{}/cgroup.freeze", self.dir)).exists()
+            }
+            fn write_cgroup_proc(&self, pid: i32) -> std::io::Result<()> {
+                fs::write(format!("{}/cgroup.procs", self.dir), format!("{pid}\n"))
+            }
+            fn read_cgroup_procs(&self) -> std::io::Result<HashSet<i32>> {
+                let s = fs::read_to_string(format!("{}/cgroup.procs", self.dir))?;
+                Ok(s.lines().filter_map(|l| l.trim().parse().ok()).collect())
+            }
+            fn write_cgroup_freeze(&self, freeze: bool) -> std::io::Result<()> {
+                fs::write(
+                    format!("{}/cgroup.freeze", self.dir),
+                    if freeze { b"1\n" } else { b"0\n" },
+                )
+            }
+            fn read_cgroup_frozen(&self) -> std::io::Result<bool> {
+                let ev = fs::read_to_string(format!("{}/cgroup.events", self.dir))?;
+                for line in ev.lines() {
+                    if line.trim() == "frozen 1" {
+                        return Ok(true);
+                    }
+                    if line.trim() == "frozen 0" {
+                        return Ok(false);
+                    }
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "missing frozen field in cgroup.events",
+                ))
+            }
+            fn send_signal(&self, pid: i32, sig: i32) -> std::io::Result<()> {
+                if unsafe { libc::kill(pid, sig) } == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            }
+            fn is_pid_stopped(&self, pid: i32) -> std::io::Result<bool> {
+                match fs::read_to_string(format!("/proc/{pid}/status")) {
+                    Ok(s) => Ok(s
+                        .lines()
+                        .find(|l| l.starts_with("State:"))
+                        .map(|l| l.contains("\tT") || l.contains("\tt"))
+                        .unwrap_or(false)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+
+        let backend = RealTestCgroupBackend {
+            dir: cg_dir.clone(),
+            pid: child_pid,
+        };
+
+        // 1. Freeze real child process in real kernel cgroup v2 -> verify frozen 1!
+        let mode = freeze_with_backend(&backend, 50, Duration::from_millis(2))
+            .expect("real cgroup2 freeze must succeed");
+        assert_eq!(mode, "cgroup2");
+        let ev_frozen = fs::read_to_string(format!("{cg_dir}/cgroup.events")).unwrap();
+        println!("AFTER FREEZE cgroup.events:\n{ev_frozen}");
+        assert!(ev_frozen.lines().any(|l| l.trim() == "frozen 1"));
+
+        // 2. Thaw real child process -> verify frozen 0!
+        thaw_with_backend(&backend, 50, Duration::from_millis(2))
+            .expect("real cgroup2 thaw must succeed");
+        let ev_thawed = fs::read_to_string(format!("{cg_dir}/cgroup.events")).unwrap();
+        println!("AFTER THAW cgroup.events:\n{ev_thawed}");
+        assert!(ev_thawed.lines().any(|l| l.trim() == "frozen 0"));
+
+        // 3. Failure handling against nonexistent cgroup path -> unfreeze_cgroup_verified MUST return Err!
+        let broken = RealTestCgroupBackend {
+            dir: "/sys/fs/cgroup/cordon-nonexistent-verify".to_owned(),
+            pid: child_pid,
+        };
+        let err = unfreeze_cgroup_verified(&broken, 5, Duration::ZERO).unwrap_err();
+        println!("FAILURE HANDLING verified: {err}");
+        assert!(err.contains("failed writing 0 to cgroup.freeze"));
+
+        // Clean up child process & test cgroup dir.
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_dir(&cg_dir);
+    }
 }
