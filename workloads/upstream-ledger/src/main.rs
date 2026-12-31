@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::fs::File;
+use std::io::BufReader;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use clap::Parser;
 use http::{Method, StatusCode};
@@ -13,14 +16,22 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::TlsAcceptor;
 
 #[derive(Parser)]
-#[command(name = "upstream-ledger", about = "Protected upstream ledger verifying secret + monotonic X-Cordon-Epoch")]
+#[command(name = "upstream-ledger", about = "Protected upstream ledger verifying secret + monotonic X-Cordon-Epoch (HTTP or rustls HTTPS)")]
 struct Args {
     #[arg(long, default_value = "0.0.0.0:8080")]
     listen: SocketAddr,
     #[arg(long, env = "LEDGER_SECRET", default_value = "SENTINEL_CORDON_DEFAULT")]
     secret: String,
+    /// Optional PEM certificate chain for native rustls HTTPS mode.
+    #[arg(long)]
+    tls_cert: Option<PathBuf>,
+    /// Optional PEM private key for native rustls HTTPS mode.
+    #[arg(long)]
+    tls_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,28 +52,70 @@ pub struct LedgerState {
     pub auth_rejections: u64,
 }
 
+#[allow(deprecated)]
+fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor> {
+    let cert_file = File::open(cert_path)
+        .with_context(|| format!("opening TLS cert {}", cert_path.display()))?;
+    let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+        .collect::<std::result::Result<_, _>>()
+        .context("parsing TLS cert PEM")?;
+
+    let key_file = File::open(key_path)
+        .with_context(|| format!("opening TLS key {}", key_path.display()))?;
+    let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
+        .context("parsing TLS key PEM")?
+        .context("no private key found in PEM")?;
+
+    let cfg = ServerConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .context("configuring rustls protocol versions")?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .context("building rustls ServerConfig")?;
+    Ok(TlsAcceptor::from(Arc::new(cfg)))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
     let expected_auth = format!("Bearer {}", args.secret);
     let state = Arc::new(Mutex::new(LedgerState::default()));
+    let tls_acceptor = match (&args.tls_cert, &args.tls_key) {
+        (Some(cert), Some(key)) => Some(load_tls_acceptor(cert, key)?),
+        (None, None) => None,
+        _ => anyhow::bail!("must provide both --tls-cert and --tls-key for HTTPS mode"),
+    };
+
     let listener = TcpListener::bind(args.listen).await?;
-    println!("upstream-ledger listening on {}", args.listen);
+    let proto = if tls_acceptor.is_some() { "https" } else { "http" };
+    println!("upstream-ledger listening on {proto}://{}", args.listen);
 
     loop {
         let (stream, _) = listener.accept().await?;
         let state = Arc::clone(&state);
         let expected_auth = expected_auth.clone();
+        let tls_acceptor = tls_acceptor.clone();
         tokio::spawn(async move {
             let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
                 let state = Arc::clone(&state);
                 let expected_auth = expected_auth.clone();
                 async move { Ok::<_, Infallible>(handle(req, &state, &expected_auth).await) }
             });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .keep_alive(true)
-                .serve_connection(TokioIo::new(stream), svc)
-                .await;
+            if let Some(acceptor) = tls_acceptor {
+                if let Ok(tls_stream) = acceptor.accept(stream).await {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(TokioIo::new(tls_stream), svc)
+                        .await;
+                }
+            } else {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(true)
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            }
         });
     }
 }
