@@ -234,6 +234,9 @@ pub mod linux_ops {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
+                // Clean up cgroup.freeze before falling back to SIGSTOP so processes are never
+                // left permanently frozen in cgroup2 when thaw_workloads("sigstop") runs!
+                let _ = fs::write(&freeze_file, b"0\n");
             }
         }
         // Convergent multi-pass SIGSTOP fallback with explicit /proc/<pid>/status verification.
@@ -276,11 +279,10 @@ pub mod linux_ops {
         Err("failed to verify workload freeze via cgroup2 or SIGSTOP".to_owned())
     }
 
-    pub fn thaw_workloads(mode: &str) {
-        if mode == "cgroup2" {
-            let freeze_file = format!("{CGROUP_WORKLOAD}/cgroup.freeze");
-            let _ = fs::write(&freeze_file, b"0\n");
-        }
+    pub fn thaw_workloads(_mode: &str) {
+        // Always attempt cgroup2 unfreeze defensively in addition to SIGCONT.
+        let freeze_file = format!("{CGROUP_WORKLOAD}/cgroup.freeze");
+        let _ = fs::write(&freeze_file, b"0\n");
         for pid in discover_workload_pids() {
             unsafe {
                 libc::kill(pid, libc::SIGCONT);
@@ -514,6 +516,20 @@ mod tests {
 
         let complete: HashSet<i32> = [101, 102, 103].into_iter().collect();
         assert!(verify_cgroup_membership_set(&discovered, &complete).is_ok());
+    }
+
+    #[test]
+    fn process_appearing_during_freeze_must_be_swept_before_success() {
+        // Simulate pass 1 migrating [101, 102], then PID 103 forks mid-freeze before verification:
+        // pass 2 MUST reject until PID 103 is also migrated into cgroup.procs (pass 3).
+        let mut cgroup_members: HashSet<i32> = [101, 102].into_iter().collect();
+        let discovered_after_fork = vec![101, 102, 103];
+        assert_eq!(
+            verify_cgroup_membership_set(&discovered_after_fork, &cgroup_members),
+            Err(vec![103])
+        );
+        cgroup_members.insert(103);
+        assert!(verify_cgroup_membership_set(&discovered_after_fork, &cgroup_members).is_ok());
     }
 
     #[test]
