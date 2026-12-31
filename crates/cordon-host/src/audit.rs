@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::warn;
 
 /// Default bounded capacity of the async event queue (events waiting to be drained into the write buffer).
@@ -101,11 +101,19 @@ struct AuditStats {
 ///    every accepted event with `seq <= target_seq` has been written, flushed, and `sync_data()`'d.
 /// 3. **Starvation-free control plane:** `Flush` and `Shutdown` use a dedicated `ctrl_tx` channel.
 /// 4. **`recent()`** is a diagnostic in-memory ring buffer only — NOT durable audit storage.
+#[derive(Default)]
+struct EnqueueState {
+    seq: u64,
+    closed: bool,
+    shutdown_started: bool,
+}
+
 #[derive(Clone)]
 pub struct AuditLogger {
     event_tx: mpsc::Sender<(u64, String)>,
     ctrl_tx: mpsc::Sender<CtrlMsg>,
-    enqueue_seq: Arc<Mutex<u64>>,
+    enqueue_state: Arc<Mutex<EnqueueState>>,
+    shutdown_done_tx: Arc<watch::Sender<Option<Result<(), AuditError>>>>,
     max_event_bytes: usize,
     recent: Arc<Mutex<VecDeque<AuditEvent>>>,
     stats: Arc<AuditStats>,
@@ -285,7 +293,9 @@ impl AuditLogger {
 
         let (event_tx, mut event_rx) = mpsc::channel::<(u64, String)>(cap);
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<CtrlMsg>(CONTROL_CHANNEL_CAPACITY);
-        let enqueue_seq = Arc::new(Mutex::new(0u64));
+        let enqueue_state = Arc::new(Mutex::new(EnqueueState::default()));
+        let (shutdown_done_tx, _shutdown_done_rx) = watch::channel(None);
+        let shutdown_done_tx = Arc::new(shutdown_done_tx);
         let recent = Arc::new(Mutex::new(VecDeque::with_capacity(512)));
         let stats = Arc::new(AuditStats::default());
         let stats_bg = Arc::clone(&stats);
@@ -378,7 +388,8 @@ impl AuditLogger {
         Self {
             event_tx,
             ctrl_tx,
-            enqueue_seq,
+            enqueue_state,
+            shutdown_done_tx,
             max_event_bytes,
             recent,
             stats,
@@ -386,9 +397,9 @@ impl AuditLogger {
     }
 
     /// Non-blocking enqueue onto the bounded audit queue.
-    /// Rejects oversized events (`> min(MAX_EVENT_BYTES, max_retained_buffer_bytes)`) or full queues
-    /// explicitly with `Err(AuditError)`. Every accepted event (`Ok(())`) is guaranteed never to be
-    /// silently discarded.
+    /// Rejects oversized events (`> min(MAX_EVENT_BYTES, max_retained_buffer_bytes)`), closed loggers
+    /// (`ChannelClosed`), or full queues (`QueueFull`) explicitly with `Err(AuditError)`.
+    /// Every accepted event (`Ok(())`) is guaranteed never to be silently discarded.
     pub fn record(&self, event: AuditEvent) -> Result<(), AuditError> {
         let line =
             serde_json::to_string(&event).map_err(|e| AuditError::Serialize(e.to_string()))?;
@@ -402,12 +413,20 @@ impl AuditLogger {
             });
         }
 
-        let mut seq_guard = self.enqueue_seq.lock().unwrap();
-        let next_seq = *seq_guard + 1;
+        let mut st = self.enqueue_state.lock().unwrap();
+        if st.closed {
+            drop(st);
+            self.stats
+                .queue_rejected_events
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(AuditError::ChannelClosed);
+        }
+
+        let next_seq = st.seq + 1;
         match self.event_tx.try_send((next_seq, line)) {
             Ok(()) => {
-                *seq_guard = next_seq;
-                drop(seq_guard);
+                st.seq = next_seq;
+                drop(st);
                 self.stats.queued_events.fetch_add(1, Ordering::Relaxed);
                 let mut q = self.recent.lock().unwrap();
                 if q.len() >= 500 {
@@ -417,14 +436,15 @@ impl AuditLogger {
                 Ok(())
             }
             Err(TrySendError::Full(_)) => {
-                drop(seq_guard);
+                drop(st);
                 self.stats
                     .queue_rejected_events
                     .fetch_add(1, Ordering::Relaxed);
                 Err(AuditError::QueueFull)
             }
             Err(TrySendError::Closed(_)) => {
-                drop(seq_guard);
+                st.closed = true;
+                drop(st);
                 self.stats
                     .queue_rejected_events
                     .fetch_add(1, Ordering::Relaxed);
@@ -437,7 +457,7 @@ impl AuditLogger {
     /// (`write_all` + `flush` + `sync_data`). Returns `Err(AuditError::Io)` if any event
     /// within `target_seq` cannot be persisted.
     pub async fn flush(&self) -> Result<(), AuditError> {
-        let target_seq = *self.enqueue_seq.lock().unwrap();
+        let target_seq = self.enqueue_state.lock().unwrap().seq;
         let (tx, rx) = oneshot::channel();
         self.ctrl_tx
             .send(CtrlMsg::Flush {
@@ -449,18 +469,49 @@ impl AuditLogger {
         rx.await.map_err(|_| AuditError::ChannelClosed)?
     }
 
-    /// Gracefully shut down the logger, draining all accepted events and surfacing any persistence failure.
+    /// Atomically close event acceptance, capture the final sequence watermark, drain and persist
+    /// every accepted event, and broadcast the result to any concurrent `shutdown()` callers.
     pub async fn shutdown(&self) -> Result<(), AuditError> {
-        let target_seq = *self.enqueue_seq.lock().unwrap();
+        let (is_initiator, target_seq) = {
+            let mut st = self.enqueue_state.lock().unwrap();
+            st.closed = true;
+            if st.shutdown_started {
+                (false, st.seq)
+            } else {
+                st.shutdown_started = true;
+                (true, st.seq)
+            }
+        };
+
+        if !is_initiator {
+            let mut rx = self.shutdown_done_tx.subscribe();
+            loop {
+                if let Some(res) = rx.borrow().clone() {
+                    return res;
+                }
+                if rx.changed().await.is_err() {
+                    return Err(AuditError::ChannelClosed);
+                }
+            }
+        }
+
         let (tx, rx) = oneshot::channel();
-        self.ctrl_tx
+        let res = match self
+            .ctrl_tx
             .send(CtrlMsg::Shutdown {
                 target_seq,
                 done: tx,
             })
             .await
-            .map_err(|_| AuditError::ChannelClosed)?;
-        rx.await.map_err(|_| AuditError::ChannelClosed)?
+        {
+            Ok(()) => match rx.await {
+                Ok(r) => r,
+                Err(_) => Err(AuditError::ChannelClosed),
+            },
+            Err(_) => Err(AuditError::ChannelClosed),
+        };
+        let _ = self.shutdown_done_tx.send(Some(res.clone()));
+        res
     }
 
     pub fn stats_snapshot(&self) -> AuditStatsSnapshot {
@@ -716,6 +767,155 @@ mod tests {
 
         let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(content.lines().count(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn audit_concurrent_producers_and_shutdown_persists_all_accepted_events() {
+        let dir = std::env::temp_dir().join(format!("cordon-audit-cshut-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+
+        let logger = AuditLogger::start_with_limits(path.clone(), 16, 2 * 1024 * 1024);
+        let accepted = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let mut producers = Vec::new();
+        for p in 0..4usize {
+            let l = logger.clone();
+            let acc = Arc::clone(&accepted);
+            producers.push(tokio::spawn(async move {
+                let mut saw_closed = false;
+                for i in 0..200usize {
+                    let id = format!("cp{p}-{i}");
+                    match l.record(sample_event(&id)) {
+                        Ok(()) => {
+                            assert!(
+                                !saw_closed,
+                                "event {id} was accepted AFTER ChannelClosed was observed!"
+                            );
+                            acc.lock().unwrap().push(id);
+                        }
+                        Err(AuditError::ChannelClosed) => {
+                            saw_closed = true;
+                        }
+                        Err(AuditError::QueueFull) => {}
+                        Err(other) => panic!("unexpected record error: {other}"),
+                    }
+                    if i % 8 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }));
+        }
+
+        // Fire two concurrent shutdown() calls mid-flight while producers are active!
+        tokio::task::yield_now().await;
+        let s1 = tokio::spawn({
+            let l = logger.clone();
+            async move { l.shutdown().await }
+        });
+        let s2 = tokio::spawn({
+            let l = logger.clone();
+            async move { l.shutdown().await }
+        });
+
+        assert!(s1.await.unwrap().is_ok());
+        assert!(s2.await.unwrap().is_ok());
+        for h in producers {
+            h.await.unwrap();
+        }
+
+        // No event may be accepted after shutdown completes.
+        assert_eq!(
+            logger.record(sample_event("after-shutdown")),
+            Err(AuditError::ChannelClosed)
+        );
+
+        // Every accepted event MUST be persisted on disk — zero loss across the shutdown boundary!
+        let expected = accepted.lock().unwrap().clone();
+        let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
+        let persisted: std::collections::HashSet<String> = on_disk
+            .lines()
+            .map(|l| serde_json::from_str::<AuditEvent>(l).unwrap().req_id)
+            .collect();
+        assert_eq!(persisted.len(), expected.len());
+        for id in &expected {
+            assert!(
+                persisted.contains(id),
+                "accepted event {id} missing from disk after concurrent shutdown!"
+            );
+        }
+        assert_eq!(logger.persisted_events(), expected.len() as u64);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn audit_concurrent_shutdown_with_stalled_writer_and_full_queue() {
+        let dir =
+            std::env::temp_dir().join(format!("cordon-audit-ssfull-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+
+        // Stall writer so bounded queue (cap = 4) saturates 100% before shutdown starts.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let logger =
+            AuditLogger::start_internal(path.clone(), 4, 64 * 1024, Some(Arc::clone(&gate)));
+
+        let accepted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut saw_full = false;
+        for i in 0..8usize {
+            let id = format!("pre-{i}");
+            match logger.record(sample_event(&id)) {
+                Ok(()) => accepted.lock().unwrap().push(id),
+                Err(AuditError::QueueFull) => saw_full = true,
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        }
+        assert!(saw_full, "expected QueueFull on stalled 4-slot queue");
+        assert_eq!(accepted.lock().unwrap().len(), 4);
+
+        // Start shutdown while writer is stalled and queue is full; also race a concurrent producer!
+        let shut_task = tokio::spawn({
+            let l = logger.clone();
+            async move { l.shutdown().await }
+        });
+        let racer = tokio::spawn({
+            let l = logger.clone();
+            let acc = Arc::clone(&accepted);
+            async move {
+                let mut closed_seen = false;
+                for i in 0..20usize {
+                    let id = format!("race-{i}");
+                    match l.record(sample_event(&id)) {
+                        Ok(()) => {
+                            assert!(!closed_seen, "accepted event after ChannelClosed!");
+                            acc.lock().unwrap().push(id);
+                        }
+                        Err(AuditError::ChannelClosed) => closed_seen = true,
+                        Err(AuditError::QueueFull) => {}
+                        Err(e) => panic!("unexpected error: {e}"),
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        gate.notify_one();
+
+        assert!(shut_task.await.unwrap().is_ok());
+        racer.await.unwrap();
+
+        let expected = accepted.lock().unwrap().clone();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        let persisted: Vec<String> = on_disk
+            .lines()
+            .map(|l| serde_json::from_str::<AuditEvent>(l).unwrap().req_id)
+            .collect();
+        assert_eq!(persisted, expected);
+        assert_eq!(logger.persisted_events(), expected.len() as u64);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
