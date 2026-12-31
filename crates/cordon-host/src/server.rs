@@ -1249,7 +1249,8 @@ impl HostApp {
                 );
             }
 
-            // 2. Durably persist the retirement audit event BEFORE mutating the outbox.
+            // 2. Durably persist a pre-commit retirement INTENT audit event BEFORE mutating the outbox.
+            // Uses `status: 0` (pre-commit intent, never HTTP 200 before SQLite commits).
             // If audit enqueue or fsync fails, the outbox is untouched and the workload remains blocked!
             let audit_req_id = uuid::Uuid::new_v4().to_string();
             if let Err(e) = self.audit.record(AuditEvent {
@@ -1260,8 +1261,8 @@ impl HostApp {
                 workload_id: parsed.workload_id.clone(),
                 epoch: 0,
                 route: format!("/admin/fence-retire:{}", parsed.route_name),
-                decision: format!("FENCE_TARGET_RETIRED:{}", parsed.reason.trim()),
-                status: 200,
+                decision: format!("FENCE_RETIREMENT_INTENT:{}", parsed.reason.trim()),
+                status: 0,
                 latency_us: 0,
             }) {
                 return error_response(
@@ -1280,12 +1281,28 @@ impl HostApp {
                 );
             }
 
-            // 3. Audit event is now durably synced on disk -> commit target retirement in SQLite.
+            // 3. Durable retirement intent is now synced on disk -> commit target retirement in SQLite.
             match self
                 .store
                 .retire_pending_fence_target(&parsed.workload_id, &target)
             {
                 Ok(Some(remaining)) => {
+                    if let Err(e) = self.audit.record(AuditEvent {
+                        ts_ms: AuditEvent::now_ms(),
+                        req_id: audit_req_id.clone(),
+                        machine_id: "admin".to_owned(),
+                        from_point: None,
+                        workload_id: parsed.workload_id.clone(),
+                        epoch: 0,
+                        route: format!("/admin/fence-retire:{}", parsed.route_name),
+                        decision: format!("FENCE_TARGET_RETIRED:{}", parsed.reason.trim()),
+                        status: 200,
+                        latency_us: 0,
+                    }) {
+                        tracing::warn!(error = %e, "failed to enqueue post-commit fence-retire completion event");
+                    } else if let Err(e) = self.audit.flush().await {
+                        tracing::warn!(error = %e, "failed to flush post-commit fence-retire completion event");
+                    }
                     return json_response(
                         StatusCode::OK,
                         &serde_json::json!({

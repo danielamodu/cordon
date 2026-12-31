@@ -1308,8 +1308,9 @@ async fn adversarial_config_drift_never_clears_outbox_and_explicit_retirement_wo
             200
         );
 
-        // Confirm retirement was durably recorded in audit.jsonl.
+        // Confirm pre-commit intent AND post-commit retirement were durably recorded in audit.jsonl.
         let audit_log = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(audit_log.contains("FENCE_RETIREMENT_INTENT:decommissioned ledger_b cluster"));
         assert!(audit_log.contains("FENCE_TARGET_RETIRED:decommissioned ledger_b cluster"));
 
         dh.abort();
@@ -1673,9 +1674,11 @@ async fn adversarial_fence_retire_fails_safely_on_audit_enqueue_and_flush_failur
     let req_id = ok_json["audit_req_id"].as_str().unwrap();
     assert!(app2.store.pending_downstream_fences().is_empty());
 
-    // Verify exact durable audit record on disk.
+    // Verify exact durable pre-commit intent (status 0) and post-commit completion (status 200) on disk.
     let audit_content = std::fs::read_to_string(&audit_path).unwrap();
     assert!(audit_content.contains(req_id));
+    assert!(audit_content.contains("FENCE_RETIREMENT_INTENT:decommissioned ledger"));
+    assert!(audit_content.contains("\"status\":0"));
     assert!(audit_content.contains("FENCE_TARGET_RETIRED:decommissioned ledger"));
 
     // Writes now succeed (200 OK).

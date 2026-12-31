@@ -59,7 +59,7 @@ Every number below was measured live on **Virtax `0.1.28`** (`m7i-flex.large`, L
 | Invariant | Naive Virtax Fork | With Cordon | Raw Evidence |
 | :--- | :--- | :--- | :--- |
 | **ECDSA Signing (`ChaCha12` CSPRNG)** | **Private key `d` stolen live in <1 s** (`pubkey_verified: true`) | **`0/10` nonce collisions**; key recovery fails | [`ecdsa-naive.json`](evidence/ecdsa-naive.json) · [`ecdsa-cordon.json`](evidence/ecdsa-cordon.json) |
-| **Node.js `v20.15.1` `randomBytes` / `randomUUID`** | **100% bit-for-bit identical** across forks (`pid: 1` unchanged) | Detected & remediated via post-fork hygiene hook | [`burst1-part2.log`](evidence/burst1-part2.log) |
+| **Node.js `v20.15.1` `randomBytes` / `randomUUID`** | **100% bit-for-bit identical** across forks (`pid: 1` unchanged) | Collision proven live; `LD_PRELOAD` `libcordon_reseed.so` interposer implemented ([`cordon_reseed.c`](workloads/cordon-reseed/cordon_reseed.c)) | [`burst1-part2.log`](evidence/burst1-part2.log) |
 | **Live 1,000-Req Cross-VM Fencing** | Split-brain: parent & child write concurrently | Parent **`500× 409`**, child **`500× 200`**, **`0` stale writes** (survives `SIGKILL`) | [`live-1000-fence.log`](evidence/live-1000-fence.log) |
 | **Host-Verified Attestation (`Hosted/Call`)** | Self-asserted guest POSTs | Verified via `Hosted/Call` → `Inspect`; spoofs rejected (**`400` / `403`**) | [`live-1000-fence.log`](evidence/live-1000-fence.log) |
 | **Direct Upstream Egress Bypass** | `5/5` direct connections succeed (`eth0=all`) | **`0/5` direct bypasses** (`eth0=none`); `100%` via `169.254.169.250` | [`burst1-part2.log`](evidence/burst1-part2.log) |
