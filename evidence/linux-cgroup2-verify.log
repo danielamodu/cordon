@@ -1,0 +1,162 @@
+=== LINUX CGROUP V2 LIVE VERIFICATION ===
+DATE_UTC: 2026-12-31T02:26:25Z
+COMMIT: d803901578f82536e1c80e8b90f0bd3080cbc05b
+KERNEL: Linux ip-172-31-23-68 7.0.0-1021-aws #22-Ubuntu SMP PREEMPT Wed Dec  2 13:39:49 UTC 2026 x86_64 GNU/Linux
+CGROUP2_MOUNT: cgroup2 on /sys/fs/cgroup type cgroup2 (rw,nosuid,nodev,noexec,relatime,nsdelegate,memory_recursiveprot,memory_hugetlb_accounting)
+
+=== [1/2] cargo test --workspace (Linux) ===
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running unittests src/lib.rs (target/debug/build/cordon-agent/0f2e2a327461eb76/out/cordon_agent-0f2e2a327461eb76)
+
+running 10 tests
+test hygiene::tests::freeze_and_thaw_cgroup2_success ... ok
+test hygiene::tests::freeze_cgroup2_stuck_frozen_1_aborts_without_sigstop ... ok
+test hygiene::tests::freeze_cgroup2_timeout_cleans_up_and_falls_back_to_sigstop ... ok
+test hygiene::tests::live_linux_cgroup2_freeze_unfreeze_and_failure_verification ... ignored, requires root privileges on a real Linux cgroup v2 host
+test hygiene::tests::freeze_cgroup2_unfreeze_write_error_aborts_without_sigstop ... ok
+test hygiene::tests::parse_proc_net_tcp6_skips_loopback_and_parses_established ... ok
+test hygiene::tests::partial_cgroup_migration_is_rejected ... ok
+test hygiene::tests::process_appearing_during_freeze_must_be_swept_before_success ... ok
+test hygiene::tests::thaw_propagates_cgroup_failure_and_still_attempts_sigcont ... ok
+test tests::agent_regenerates_machine_id_attests_and_enforces_parent_only_watchdog ... ok
+
+test result: ok. 9 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running unittests src/main.rs (target/debug/build/cordon-agent/ccb1ef6f416f29e2/out/cordon_agent-ccb1ef6f416f29e2)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/cordon-bench/63c0f44a2226cf46/out/cordon_bench-63c0f44a2226cf46)
+
+running 1 test
+test ecdsa::tests::ecdsa_recovery_steals_key_on_cloned_chacha12_and_fails_after_reseed ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/cordon-ctl/84a8b7f29e07d42c/out/cordon_ctl-84a8b7f29e07d42c)
+
+running 1 test
+test tests::cli_parses_all_subcommands ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/cordon-host/9b0f937b9bfb63ac/out/cordon_host-9b0f937b9bfb63ac)
+
+running 10 tests
+test audit::tests::audit_enforces_bounded_queue_and_allows_flush_under_saturation ... ok
+test audit::tests::audit_retained_buffer_overflow_tracks_buffer_rejection_separately ... ok
+test audit::tests::audit_shutdown_drains_pending_events_to_disk ... ok
+test audit::tests::audit_write_failure_retains_buffer_and_reports_error ... ok
+test config::tests::parses_virtax_null_config_without_panicking ... ok
+test mock_worker::mock_whois_resolves_placed_with_labels_and_from_point ... ok
+test audit::tests::audit_flush_ordering_under_concurrent_producers_and_saturation ... ok
+test store::tests::store_late_point_lineage_registration_preserves_true_parent ... ok
+test store::tests::store_multi_generation_and_late_fork_point_revocation ... ok
+test store::tests::store_single_active_writer_standby_and_monotonic_promotion ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/main.rs (target/debug/build/cordon-host/0fe63ffed2a01524/out/cordon_host-0fe63ffed2a01524)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/proxy_integration.rs (target/debug/build/cordon-host/3239d309893bbfea/out/proxy_integration-3239d309893bbfea)
+
+running 5 tests
+test proxy_integration_enforces_quarantine_standby_fencing_and_secret_injection ... ok
+test proxy_regression_autopromote_terminal_failure_and_concurrent_point_revocation ... ok
+test proxy_integration_hung_upstream_does_not_deadlock_promote ... ok
+test proxy_regression_downstream_fence_rejects_already_received_paused_stale_write ... ok
+test proxy_regression_p1_isolation_failed_promote_standby_revoke_point_revoke_and_slow_body ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running unittests src/lib.rs (target/debug/build/cordon-proto/c6ff318c9fef1652/out/cordon_proto-c6ff318c9fef1652)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/ecdsa-signer/b1e12861000b49b3/out/ecdsa_signer-b1e12861000b49b3)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/upstream-ledger/bd3ffd98c10aed57/out/upstream_ledger-bd3ffd98c10aed57)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests cordon_agent
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests cordon_host
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests cordon_proto
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+=== [2/2] Privileged Real Linux Kernel cgroup v2 Test ===
+   Compiling futures-util v0.3.34
+   Compiling futures-channel v0.3.34
+   Compiling rand_chacha v0.3.1
+   Compiling subtle v2.6.1
+   Compiling rustls v0.23.49
+   Compiling tokio-util v0.7.20
+   Compiling h2 v0.4.21
+   Compiling hyper v1.13.1
+   Compiling tower v0.5.3
+   Compiling axum-core v0.4.5
+   Compiling hyper-util v0.1.23
+   Compiling rand v0.8.8
+   Compiling axum v0.7.9
+   Compiling tower v0.4.13
+   Compiling hyper-timeout v0.5.2
+   Compiling tokio-rustls v0.26.6
+   Compiling tower-http v0.6.11
+   Compiling hyper-rustls v0.27.11
+   Compiling reqwest v0.12.28
+   Compiling tonic v0.12.3
+   Compiling cordon-proto v0.1.0 (/home/ubuntu/cordon/crates/cordon-proto)
+   Compiling cordon-agent v0.1.0 (/home/ubuntu/cordon/crates/cordon-agent)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 22.07s
+     Running unittests src/lib.rs (target/debug/build/cordon-agent/8fae5151bc6d2dc3/out/cordon_agent-8fae5151bc6d2dc3)
+
+running 1 test
+AFTER FREEZE cgroup.events:
+populated 1
+frozen 1
+
+AFTER THAW cgroup.events:
+populated 1
+frozen 0
+
+FAILURE HANDLING verified: failed writing 0 to cgroup.freeze: No such file or directory (os error 2)
+test hygiene::tests::live_linux_cgroup2_freeze_unfreeze_and_failure_verification ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/cordon-agent/28d9f365ecdc7ef0/out/cordon_agent-28d9f365ecdc7ef0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+=== LIVE LINUX CGROUP V2 VERIFICATION PASSED ===
