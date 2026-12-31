@@ -42,6 +42,7 @@ enum AuditMsg {
 struct AuditStats {
     persisted_events: AtomicU64,
     failed_flushes: AtomicU64,
+    dropped_events: AtomicU64,
     buffered_bytes: AtomicU64,
 }
 
@@ -84,6 +85,9 @@ impl AuditLogger {
                                         buf.push('\n');
                                         pending_events += 1;
                                         stats_bg.buffered_bytes.store(buf.len() as u64, Ordering::Relaxed);
+                                    } else {
+                                        let dropped = stats_bg.dropped_events.fetch_add(1, Ordering::Relaxed) + 1;
+                                        warn!(dropped, max_bytes = MAX_RETAINED_BUFFER_BYTES, "audit buffer full; dropping oldest overflow event");
                                     }
                                 }
                             }
@@ -136,6 +140,10 @@ impl AuditLogger {
 
     pub fn failed_flushes(&self) -> u64 {
         self.stats.failed_flushes.load(Ordering::Relaxed)
+    }
+
+    pub fn dropped_events(&self) -> u64 {
+        self.stats.dropped_events.load(Ordering::Relaxed)
     }
 
     pub fn buffered_bytes(&self) -> u64 {
