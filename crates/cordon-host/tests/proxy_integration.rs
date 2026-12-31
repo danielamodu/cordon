@@ -311,6 +311,167 @@ async fn proxy_integration_enforces_quarantine_standby_fencing_and_secret_inject
 }
 
 #[tokio::test]
+async fn proxy_regression_autopromote_terminal_failure_and_concurrent_point_revocation() {
+    let (upstream_addr, _seen, upstream_handle) = spawn_mock_upstream().await;
+    let mut routes = HashMap::new();
+    routes.insert(
+        "ledger".to_owned(),
+        RouteConfig {
+            upstream: format!("http://{upstream_addr}"),
+            fenced: true,
+            secret_header: None,
+            secret_env: None,
+            secret_prefix: None,
+            require_label: None,
+        },
+    );
+
+    let cfg = HostConfig {
+        on_fork: OnForkPolicy::AutoPromote,
+        require_attest: false,
+        verify_guest_call: false,
+        promote_drain_ms: 80,
+        routes,
+        ..Default::default()
+    };
+
+    let make_placed = |id: &str, wl: &str, from: Option<&str>| Placed {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        labels: HashMap::from([("cordon.workload".to_owned(), wl.to_owned())]),
+        from: from.map(ToOwned::to_owned),
+        ..Default::default()
+    };
+
+    let mock_worker = MockHosted::new();
+    mock_worker.register("10.64.9.2", make_placed("mch_ap_parent", "wl-ap", None));
+    mock_worker.register("10.64.9.3", make_placed("mch_ap_revoked", "wl-ap", Some("pnt_ap_1")));
+    mock_worker.register("10.64.9.4", make_placed("mch_ap_child2", "wl-ap", Some("pnt_ap_2")));
+    let (worker_addr, worker_handle) = mock_worker.spawn_tcp().await;
+    let ch = connect_worker(&format!("tcp://{worker_addr}")).await.unwrap();
+    let worker_client = HostedClient::new(ch);
+
+    let tmp = std::env::temp_dir().join(format!("cordon-ap-reg-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(&tmp.join("cordon.db")).unwrap();
+    let audit = AuditLogger::start(tmp.join("audit.jsonl"));
+    let app = HostApp::new(store, cfg, worker_client, audit, true).unwrap();
+
+    let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data_addr = data_listener.local_addr().unwrap();
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let data_handle = tokio::spawn(app.clone().serve_data(data_listener));
+    let admin_handle = tokio::spawn(app.clone().serve_admin(admin_listener));
+
+    let client = reqwest::Client::new();
+
+    // Activate parent (Epoch 1).
+    assert_eq!(
+        client
+            .post(format!("http://{data_addr}/proxy/ledger/write"))
+            .header("x-cordon-test-peer", "10.64.9.2")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // Register & revoke child (mch_ap_revoked -> REVOKED terminal state).
+    let _ = client
+        .get(format!("http://{data_addr}/v1/whoami"))
+        .header("x-cordon-test-peer", "10.64.9.3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .post(format!("http://{admin_addr}/admin/revoke"))
+            .json(&serde_json::json!({"machine_id": "mch_ap_revoked"}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // Failed AutoPromote attest from terminal REVOKED child -> 403; active parent MUST NOT be poisoned!
+    assert_eq!(
+        client
+            .post(format!("http://{data_addr}/v1/attest"))
+            .header("x-cordon-test-peer", "10.64.9.3")
+            .json(&AttestRequest {
+                new_machine_id_hash: "cccccccccccccccccccccccccccccccc".to_owned(),
+                sockets_destroyed: 0,
+                signaled_pids: vec![],
+                hook_moment: "HOOK_AFTER_START_FROM_POINT".to_owned(),
+                hygiene_ms: 1,
+                freeze_mode: "cgroup2".to_owned(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{data_addr}/proxy/ledger/write"))
+            .header("x-cordon-test-peer", "10.64.9.2")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200,
+        "failed AutoPromote attest poisoned active parent!"
+    );
+
+    // Concurrent point revocation while child2 auto-promotes from pnt_ap_2:
+    // Both operations must serialize cleanly and leave child2 revoked afterward.
+    let attest_fut = client
+        .post(format!("http://{data_addr}/v1/attest"))
+        .header("x-cordon-test-peer", "10.64.9.4")
+        .json(&AttestRequest {
+            new_machine_id_hash: "dddddddddddddddddddddddddddddddd".to_owned(),
+            sockets_destroyed: 0,
+            signaled_pids: vec![],
+            hook_moment: "HOOK_AFTER_START_FROM_POINT".to_owned(),
+            hygiene_ms: 1,
+            freeze_mode: "cgroup2".to_owned(),
+        })
+        .send();
+    let revoke_fut = client
+        .post(format!("http://{admin_addr}/admin/revoke"))
+        .json(&serde_json::json!({"point_id": "pnt_ap_2"}))
+        .send();
+    let (r_att, r_rev) = tokio::join!(attest_fut, revoke_fut);
+    assert_eq!(r_rev.unwrap().status().as_u16(), 200);
+    let _ = r_att.unwrap();
+
+    // After revoke_point("pnt_ap_2"), mch_ap_child2 MUST be rejected with 403!
+    assert_eq!(
+        client
+            .post(format!("http://{data_addr}/proxy/ledger/write"))
+            .header("x-cordon-test-peer", "10.64.9.4")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+
+    data_handle.abort();
+    admin_handle.abort();
+    worker_handle.abort();
+    upstream_handle.abort();
+}
+
+#[tokio::test]
 async fn proxy_integration_hung_upstream_does_not_deadlock_promote() {
     let hung_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hung_addr = hung_listener.local_addr().unwrap();

@@ -275,27 +275,69 @@ impl HostApp {
                 }
             }
             let hygiene_json = serde_json::to_string(&attest_req).unwrap_or_else(|_| "{}".to_owned());
-            // If AutoPromote policy is active, acquire the workload drain barrier & cancel prior epoch
-            // before transitioning so AutoPromote has the exact same linearizability guarantee as promote()!
-            let _auto_promote_guard = if self.config.on_fork == crate::config::OnForkPolicy::AutoPromote {
-                let wl = workload_of(&placed);
-                let old_ep = self
-                    .store
-                    .snapshot()
-                    .workloads
-                    .get(&wl)
-                    .map(|w| w.active_epoch)
-                    .unwrap_or(0);
-                if old_ep > 0 {
-                    self.cancel_epoch(&wl, old_ep);
-                }
-                let lock = self.workload_lock(&wl);
-                Some(lock.write_owned().await)
-            } else {
-                None
-            };
+            // If AutoPromote policy is active, pre-validate that this incarnation is NOT already
+            // terminal (FENCED/REVOKED), acquire the workload drain barrier first, and cancel the
+            // old epoch ONLY if `store.attest()` commits a promotion (never poison active parent!).
+            let (auto_promote_guard, auto_promote_wl, auto_promote_old_ep) =
+                if self.config.on_fork == crate::config::OnForkPolicy::AutoPromote {
+                    let wl = workload_of(&placed);
+                    let snap = self.store.snapshot();
+                    if let Some(existing) = snap.incarnations.get(&placed.id) {
+                        if matches!(
+                            existing.state,
+                            crate::store::IncarnationState::Revoked
+                                | crate::store::IncarnationState::Fenced
+                        ) {
+                            return error_response(
+                                StatusCode::FORBIDDEN,
+                                "terminal-state",
+                                &format!(
+                                    "incarnation {} is {} and cannot attest",
+                                    existing.machine_id,
+                                    existing.state.as_str()
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                    let old_ep = snap
+                        .workloads
+                        .get(&wl)
+                        .map(|w| w.active_epoch)
+                        .unwrap_or(0);
+                    let already_active = snap
+                        .incarnations
+                        .get(&placed.id)
+                        .map(|i| i.state == crate::store::IncarnationState::Active)
+                        .unwrap_or(false);
+                    let cancel_handle = if old_ep > 0 && !already_active {
+                        let app_clone = self.clone();
+                        let wl_clone = wl.clone();
+                        let drain_ms = self.config.promote_drain_ms;
+                        Some(tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(drain_ms)).await;
+                            app_clone.cancel_epoch(&wl_clone, old_ep);
+                        }))
+                    } else {
+                        None
+                    };
+                    let lock = self.workload_lock(&wl);
+                    let wg = lock.write_owned().await;
+                    if let Some(h) = cancel_handle {
+                        h.abort();
+                    }
+                    (Some(wg), Some(wl), if already_active { 0 } else { old_ep })
+                } else {
+                    (None, None, 0)
+                };
             match self.store.attest(&placed, &hygiene_json, self.config.on_fork) {
                 Ok(inc) => {
+                    if let Some(wl) = auto_promote_wl.as_deref() {
+                        if auto_promote_old_ep > 0 && inc.epoch > auto_promote_old_ep {
+                            self.cancel_epoch(wl, auto_promote_old_ep);
+                        }
+                    }
+                    drop(auto_promote_guard);
                     if inc.epoch > 0 {
                         self.prune_epoch_tokens(&inc.workload_id, inc.epoch);
                     }
@@ -311,7 +353,7 @@ impl HostApp {
                         status: 200,
                         latency_us: started.elapsed().as_micros() as u64,
                     });
-                    self.audit.flush().await;
+                    let _ = self.audit.flush().await;
                     let resp = AttestResponse {
                         machine_id: inc.machine_id,
                         workload: inc.workload_id,
@@ -321,6 +363,12 @@ impl HostApp {
                     return json_response(StatusCode::OK, &resp, false);
                 }
                 Err(StoreError::TerminalState(id, st)) => {
+                    if let Some(wl) = auto_promote_wl.as_deref() {
+                        if auto_promote_old_ep > 0 {
+                            self.reset_epoch_token(wl, auto_promote_old_ep);
+                        }
+                    }
+                    drop(auto_promote_guard);
                     return error_response(
                         StatusCode::FORBIDDEN,
                         "terminal-state",
@@ -329,6 +377,12 @@ impl HostApp {
                     );
                 }
                 Err(e) => {
+                    if let Some(wl) = auto_promote_wl.as_deref() {
+                        if auto_promote_old_ep > 0 {
+                            self.reset_epoch_token(wl, auto_promote_old_ep);
+                        }
+                    }
+                    drop(auto_promote_guard);
                     return error_response(StatusCode::INTERNAL_SERVER_ERROR, "attest-error", &e.to_string(), false);
                 }
             }
@@ -810,7 +864,7 @@ impl HostApp {
                         status: 200,
                         latency_us: 0,
                     });
-                    self.audit.flush().await;
+                    let _ = self.audit.flush().await;
                     return json_response(StatusCode::OK, &res, false);
                 }
                 Err(StoreError::StillQuarantined(m)) => {
@@ -868,7 +922,7 @@ impl HostApp {
                     let _wg = lock.write().await;
                     match self.store.revoke_machine(&mid) {
                         Ok(res) => {
-                            self.audit.flush().await;
+                            let _ = self.audit.flush().await;
                             return json_response(StatusCode::OK, &res, false);
                         }
                         Err(e) => {
@@ -882,30 +936,60 @@ impl HostApp {
                     return error_response(StatusCode::NOT_FOUND, "not-found", "machine_id not found", false);
                 }
             } else if let Some(pid) = parsed.point_id {
-                // Resolve ONLY the workloads actually descended from `pid` so revoking a Point
-                // for workload A never locks or cancels unrelated workload B (or unaffected active parents)!
-                let affected = match self.store.affected_active_epochs_for_point(&pid) {
-                    Ok(v) => v,
-                    Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "revoke-error", &e.to_string(), false),
-                };
-                for (wl, active_ep) in &affected {
-                    if let Some(ep) = active_ep {
-                        self.cancel_epoch(wl, *ep);
+                // Lock-and-revalidate convergence loop: closes the discovery-to-lock race so
+                // any descendant registered/promoted while acquiring locks is also locked & cancelled,
+                // while still never locking or cancelling unrelated workloads!
+                let mut guards = Vec::new();
+                let mut locked_wls: Vec<String> = Vec::new();
+                let mut cancelled_epochs: Vec<(String, u64)> = Vec::new();
+
+                let final_affected = loop {
+                    let affected = match self.store.affected_active_epochs_for_point(&pid) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            for (wl, ep) in &cancelled_epochs {
+                                self.reset_epoch_token(wl, *ep);
+                            }
+                            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "revoke-error", &e.to_string(), false);
+                        }
+                    };
+                    let target_wls: Vec<String> = affected.iter().map(|(wl, _)| wl.clone()).collect();
+                    if target_wls == locked_wls {
+                        for (wl, active_ep) in &affected {
+                            if let Some(ep) = active_ep {
+                                if !cancelled_epochs.contains(&(wl.clone(), *ep)) {
+                                    self.cancel_epoch(wl, *ep);
+                                    cancelled_epochs.push((wl.clone(), *ep));
+                                }
+                            }
+                        }
+                        break affected;
                     }
-                }
-                let locks: Vec<_> = affected.iter().map(|(wl, _)| self.workload_lock(wl)).collect();
-                let mut guards = Vec::with_capacity(locks.len());
-                for l in &locks {
-                    guards.push(l.write().await);
-                }
+                    // Release prior guards before re-acquiring in strict sorted order (deadlock-free).
+                    guards.clear();
+                    locked_wls = target_wls;
+                    for (wl, active_ep) in &affected {
+                        if let Some(ep) = active_ep {
+                            if !cancelled_epochs.contains(&(wl.clone(), *ep)) {
+                                self.cancel_epoch(wl, *ep);
+                                cancelled_epochs.push((wl.clone(), *ep));
+                            }
+                        }
+                    }
+                    let locks: Vec<_> = locked_wls.iter().map(|wl| self.workload_lock(wl)).collect();
+                    for l in locks {
+                        guards.push(l.write_owned().await);
+                    }
+                };
+
                 match self.store.revoke_point(&pid) {
                     Ok(res) => {
                         drop(guards);
-                        self.audit.flush().await;
+                        let _ = self.audit.flush().await;
                         return json_response(StatusCode::OK, &res, false);
                     }
                     Err(e) => {
-                        for (wl, active_ep) in &affected {
+                        for (wl, active_ep) in &final_affected {
                             if let Some(ep) = active_ep {
                                 self.reset_epoch_token(wl, *ep);
                             }
