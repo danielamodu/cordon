@@ -23,7 +23,7 @@
   <p>
     <img src="https://img.shields.io/badge/rust-1.80%2B-orange?style=flat-square" alt="Rust" />
     <img src="https://img.shields.io/badge/virtax-0.1.28%20live%20verified-2ea043?style=flat-square" alt="Virtax 0.1.28" />
-    <img src="https://img.shields.io/badge/tests-10%2F10%20passing-2ea043?style=flat-square" alt="Tests Passing" />
+    <img src="https://img.shields.io/badge/tests-15%2F15%20passing-2ea043?style=flat-square" alt="Tests Passing" />
     <img src="https://img.shields.io/badge/stale%20writes-0%20%2F%201%2C000-0969da?style=flat-square" alt="0 Stale Writes" />
     <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License Apache-2.0" />
   </p>
@@ -116,8 +116,8 @@ Every number below was measured live on **Virtax `0.1.28`** (`m7i-flex.large`, L
    - `promote()`, `AutoPromote`, and `revoke_point()` acquire a per-workload `tokio::sync::RwLock` and trigger per-`(workload, epoch)` `CancellationToken`s (covering both upstream headers and response body streaming) before committing `Epoch + 1` to SQLite WAL (`synchronous=FULL`).
    - Steady-state `/proxy/*` reads an immutable in-memory `AuthSnapshot` (**0 disk `fsync`s**).
 
-4. **Automatic Multi-Generation Revocation & Zero-RAM Secrets**
-   - `store.rs::register_or_get` automatically records `point_lineage` when new fork Points appear on a workload, so `cordon-ctl revoke --point <pnt>` recursively revokes children, grandchildren, and any future late forks (`403`).
+4. **Multi-Generation Revocation & Zero-RAM Secrets**
+   - Multi-generation `point_lineage` is recorded explicitly at capture time (`cordon-ctl lineage <pnt> <source_machine>` / `POST /admin/lineage`) — never guessed from whichever machine happens to be active later — so `cordon-ctl revoke --point <pnt>` recursively revokes children, grandchildren, and any future late forks (`403`) without misattributing historical points.
    - Guests run with `--egress eth0=none` and never receive upstream credentials; `cordon-host` injects secrets from Virtax's secret store, fails closed if misconfigured, and strips `Authorization` / `Set-Cookie` / `X-Cordon-*` headers on responses.
 
 <br />

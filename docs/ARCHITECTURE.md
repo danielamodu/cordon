@@ -62,7 +62,7 @@ Every VM incarnation `(machine_id, workload_id, from_point)` moves strictly thro
 - **Single-writer invariant:** At most one incarnation per `workload_id` is `ACTIVE` at any instant.
 - **In-flight drain barrier:** Fenced `/proxy/*` requests hold a per-workload `RwLock::read()` guard and select against `epoch_tokens[(workload, epoch)]` across both upstream headers and response body streaming. `promote()`, `AutoPromote`, and `revoke_point()` acquire `RwLock::write()` and cancel prior-epoch tokens before committing the new epoch to SQLite WAL (`synchronous=FULL`).
 - **Zero-fsync hot path:** Every mutating SQLite transaction (`BEGIN IMMEDIATE`) publishes an immutable `Arc<AuthSnapshot>`. Steady-state `/proxy/*` authorization reads `AuthSnapshot` in memory with **0 SQLite disk writes**.
-- **Automatic multi-generation lineage:** When a new `from_point` arrives for a workload with an active machine, `register_or_get` automatically records `(from_point -> active_machine_id)` in `point_lineage`. `revoke_point(pnt)` performs a recursive BFS over descendants and persists `pnt` in `revoked_points` so late forks are rejected immediately.
+- **Explicit capture-time multi-generation lineage:** `point_lineage` is recorded explicitly at capture time (`cordon-ctl lineage <pnt> <source_machine>` / `/admin/lineage`) rather than inferred from whichever machine happens to be active later. `revoke_point(pnt)` uses a deadlock-free lock-and-revalidate convergence loop over affected workloads, performs a recursive BFS over descendants, and persists `pnt` in `revoked_points` so late forks are rejected immediately.
 
 ---
 
