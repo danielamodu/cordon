@@ -184,7 +184,11 @@ impl HostApp {
         Ok(())
     }
 
-    async fn resolve_caller(&self, req: &Request<Incoming>, peer: SocketAddr) -> Result<Placed, StatusCode> {
+    async fn resolve_caller(
+        &self,
+        req: &Request<Incoming>,
+        peer: SocketAddr,
+    ) -> Result<Placed, StatusCode> {
         let peer_ip = peer.ip().to_canonical();
         let caller_ip = if self.allow_test_peer_header && peer_ip.is_loopback() {
             req.headers()
@@ -197,10 +201,7 @@ impl HostApp {
         };
 
         let mut worker = self.worker.clone();
-        match worker
-            .who_is(WhoIsRequest { address: caller_ip })
-            .await
-        {
+        match worker.who_is(WhoIsRequest { address: caller_ip }).await {
             Ok(resp) => Ok(resp.into_inner()),
             Err(_) => Err(StatusCode::FORBIDDEN),
         }
@@ -223,14 +224,29 @@ impl HostApp {
         let placed = match self.resolve_caller(&req, peer).await {
             Ok(p) => p,
             Err(code) => {
-                return error_response(code, "unknown-caller", "worker WhoIs did not recognize caller IP", true);
+                return error_response(
+                    code,
+                    "unknown-caller",
+                    "worker WhoIs did not recognize caller IP",
+                    true,
+                );
             }
         };
 
         if method == Method::GET && path == "/v1/whoami" {
-            let inc = match self.store.register_or_get(&placed, self.config.require_attest) {
+            let inc = match self
+                .store
+                .register_or_get(&placed, self.config.require_attest)
+            {
                 Ok(i) => i,
-                Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store-error", &e.to_string(), false),
+                Err(e) => {
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "store-error",
+                        &e.to_string(),
+                        false,
+                    )
+                }
             };
             let body = WhoAmIResponse {
                 machine_id: inc.machine_id,
@@ -244,11 +260,25 @@ impl HostApp {
         if method == Method::POST && path == "/v1/attest" {
             let body_bytes = match read_limited_body(req.into_body(), 1024 * 1024).await {
                 Ok(b) => b,
-                Err(code) => return error_response(code, "bad-body", "invalid or oversized attest body", false),
+                Err(code) => {
+                    return error_response(
+                        code,
+                        "bad-body",
+                        "invalid or oversized attest body",
+                        false,
+                    )
+                }
             };
             let attest_req: AttestRequest = match serde_json::from_slice(&body_bytes) {
                 Ok(v) => v,
-                Err(e) => return error_response(StatusCode::BAD_REQUEST, "invalid-json", &e.to_string(), false),
+                Err(e) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid-json",
+                        &e.to_string(),
+                        false,
+                    )
+                }
             };
             // Validate 32-char lowercase hex machine-id hash (rejects trivial forged payloads like "deadbeef").
             let mid_ok = attest_req.new_machine_id_hash.len() == 32
@@ -297,7 +327,8 @@ impl HostApp {
                     );
                 }
             }
-            let hygiene_json = serde_json::to_string(&attest_req).unwrap_or_else(|_| "{}".to_owned());
+            let hygiene_json =
+                serde_json::to_string(&attest_req).unwrap_or_else(|_| "{}".to_owned());
             // If AutoPromote policy is active, pre-validate that this incarnation is NOT already
             // terminal (FENCED/REVOKED), acquire the workload drain barrier first, and cancel the
             // old epoch ONLY if `store.attest()` commits a promotion (never poison active parent!).
@@ -323,11 +354,7 @@ impl HostApp {
                             );
                         }
                     }
-                    let old_ep = snap
-                        .workloads
-                        .get(&wl)
-                        .map(|w| w.active_epoch)
-                        .unwrap_or(0);
+                    let old_ep = snap.workloads.get(&wl).map(|w| w.active_epoch).unwrap_or(0);
                     let already_active = snap
                         .incarnations
                         .get(&placed.id)
@@ -353,7 +380,10 @@ impl HostApp {
                 } else {
                     (None, None, 0)
                 };
-            match self.store.attest(&placed, &hygiene_json, self.config.on_fork) {
+            match self
+                .store
+                .attest(&placed, &hygiene_json, self.config.on_fork)
+            {
                 Ok(inc) => {
                     if let Some(wl) = auto_promote_wl.as_deref() {
                         if auto_promote_old_ep > 0 && inc.epoch > auto_promote_old_ep {
@@ -362,12 +392,13 @@ impl HostApp {
                     }
                     drop(auto_promote_guard);
                     if auto_promote_wl.is_some() && inc.epoch > auto_promote_old_ep {
-                        self.notify_downstream_fence(&inc.workload_id, inc.epoch).await;
+                        self.notify_downstream_fence(&inc.workload_id, inc.epoch)
+                            .await;
                     }
                     if inc.epoch > 0 {
                         self.prune_epoch_tokens(&inc.workload_id, inc.epoch);
                     }
-                    self.audit.record(AuditEvent {
+                    if let Err(e) = self.audit.record(AuditEvent {
                         ts_ms: AuditEvent::now_ms(),
                         req_id,
                         machine_id: inc.machine_id.clone(),
@@ -378,8 +409,12 @@ impl HostApp {
                         decision: format!("ATTESTED_{}", inc.state.as_str()),
                         status: 200,
                         latency_us: started.elapsed().as_micros() as u64,
-                    });
-                    let _ = self.audit.flush().await;
+                    }) {
+                        tracing::warn!(error = %e, "failed to enqueue attest audit event");
+                    }
+                    if let Err(e) = self.audit.flush().await {
+                        tracing::warn!(error = %e, "failed to flush attest audit log");
+                    }
                     let resp = AttestResponse {
                         machine_id: inc.machine_id,
                         workload: inc.workload_id,
@@ -409,7 +444,12 @@ impl HostApp {
                         }
                     }
                     drop(auto_promote_guard);
-                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "attest-error", &e.to_string(), false);
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "attest-error",
+                        &e.to_string(),
+                        false,
+                    );
                 }
             }
         }
@@ -418,7 +458,12 @@ impl HostApp {
             return self.handle_proxy(req, placed, rest, req_id, started).await;
         }
 
-        error_response(StatusCode::NOT_FOUND, "not-found", "unknown endpoint", false)
+        error_response(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "unknown endpoint",
+            false,
+        )
     }
 
     async fn handle_proxy(
@@ -443,16 +488,26 @@ impl HostApp {
             );
         };
 
-        let inc = match self.store.register_or_get(&placed, self.config.require_attest) {
+        let inc = match self
+            .store
+            .register_or_get(&placed, self.config.require_attest)
+        {
             Ok(i) => i,
-            Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "store-error", &e.to_string(), false),
+            Err(e) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store-error",
+                    &e.to_string(),
+                    false,
+                )
+            }
         };
 
         // Check label policy if configured.
         if let Some(req_labels) = &route.require_label {
             for (k, v) in req_labels {
                 if placed.labels.get(k) != Some(v) {
-                    self.audit.record(AuditEvent {
+                    if let Err(e) = self.audit.record(AuditEvent {
                         ts_ms: AuditEvent::now_ms(),
                         req_id,
                         machine_id: inc.machine_id,
@@ -463,15 +518,23 @@ impl HostApp {
                         decision: "POLICY_LABEL_DENIED".to_owned(),
                         status: 403,
                         latency_us: started.elapsed().as_micros() as u64,
-                    });
-                    return error_response(StatusCode::FORBIDDEN, "label-denied", "label policy mismatch", true);
+                    }) {
+                        tracing::warn!(error = %e, "failed to enqueue label-denied audit event");
+                    }
+                    return error_response(
+                        StatusCode::FORBIDDEN,
+                        "label-denied",
+                        "label policy mismatch",
+                        true,
+                    );
                 }
             }
         }
 
         // Fast-path rejection BEFORE reading body or acquiring workload RwLock.
         let pre_decision = self.store.authorize_request(&inc.machine_id, route.fenced);
-        if let Some(rej) = self.reject_if_denied(&pre_decision, &inc, route_name, &req_id, started) {
+        if let Some(rej) = self.reject_if_denied(&pre_decision, &inc, route_name, &req_id, started)
+        {
             return rej;
         }
 
@@ -500,7 +563,12 @@ impl HostApp {
         {
             Ok(Ok(b)) => b,
             Ok(Err(code)) => {
-                return error_response(code, "body-limit", "request body read failed or exceeded limit", false);
+                return error_response(
+                    code,
+                    "body-limit",
+                    "request body read failed or exceeded limit",
+                    false,
+                );
             }
             Err(_) => {
                 return error_response(
@@ -592,7 +660,7 @@ impl HostApp {
 
         let upstream_resp = tokio::select! {
             _ = cancel_tok.cancelled() => {
-                self.audit.record(AuditEvent {
+                if let Err(e) = self.audit.record(AuditEvent {
                     ts_ms: AuditEvent::now_ms(),
                     req_id,
                     machine_id: inc.machine_id,
@@ -603,7 +671,9 @@ impl HostApp {
                     decision: "CANCELLED_ON_EPOCH_TRANSITION".to_owned(),
                     status: 409,
                     latency_us: started.elapsed().as_micros() as u64,
-                });
+                }) {
+                    tracing::warn!(error = %e, "failed to enqueue cancel audit event");
+                }
                 return error_response(
                     StatusCode::CONFLICT,
                     "epoch-cancelled",
@@ -644,13 +714,23 @@ impl HostApp {
                 let bytes = match bytes_res {
                     Ok(b) if b.len() <= self.config.max_body_bytes => b,
                     Ok(_) => {
-                        return error_response(StatusCode::BAD_GATEWAY, "upstream-too-large", "upstream response exceeded limit", false);
+                        return error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "upstream-too-large",
+                            "upstream response exceeded limit",
+                            false,
+                        );
                     }
                     Err(e) => {
-                        return error_response(StatusCode::BAD_GATEWAY, "upstream-read-error", &e.to_string(), false);
+                        return error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "upstream-read-error",
+                            &e.to_string(),
+                            false,
+                        );
                     }
                 };
-                self.audit.record(AuditEvent {
+                if let Err(e) = self.audit.record(AuditEvent {
                     ts_ms: AuditEvent::now_ms(),
                     req_id: req_id.clone(),
                     machine_id: inc.machine_id,
@@ -661,7 +741,9 @@ impl HostApp {
                     decision: "ALLOWED".to_owned(),
                     status: status.as_u16(),
                     latency_us: started.elapsed().as_micros() as u64,
-                });
+                }) {
+                    tracing::warn!(error = %e, "failed to enqueue allowed audit event");
+                }
 
                 let mut builder = Response::builder().status(status);
                 for (name, val) in &resp_headers {
@@ -689,7 +771,7 @@ impl HostApp {
                 builder.body(Full::new(bytes)).unwrap()
             }
             Err(e) => {
-                self.audit.record(AuditEvent {
+                if let Err(e) = self.audit.record(AuditEvent {
                     ts_ms: AuditEvent::now_ms(),
                     req_id,
                     machine_id: inc.machine_id,
@@ -700,8 +782,15 @@ impl HostApp {
                     decision: "UPSTREAM_ERROR".to_owned(),
                     status: 502,
                     latency_us: started.elapsed().as_micros() as u64,
-                });
-                error_response(StatusCode::BAD_GATEWAY, "upstream-error", &e.to_string(), false)
+                }) {
+                    tracing::warn!(error = %e, "failed to enqueue upstream-error audit event");
+                }
+                error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream-error",
+                    &e.to_string(),
+                    false,
+                )
             }
         }
     }
@@ -746,7 +835,7 @@ impl HostApp {
             ),
         };
 
-        self.audit.record(AuditEvent {
+        if let Err(e) = self.audit.record(AuditEvent {
             ts_ms: AuditEvent::now_ms(),
             req_id: req_id.to_owned(),
             machine_id: inc.machine_id.clone(),
@@ -757,7 +846,9 @@ impl HostApp {
             decision: audit_dec.to_owned(),
             status: status.as_u16(),
             latency_us: started.elapsed().as_micros() as u64,
-        });
+        }) {
+            tracing::warn!(error = %e, "failed to enqueue denied audit event");
+        }
 
         Some(error_response(status, code, &msg, true))
     }
@@ -812,12 +903,24 @@ impl HostApp {
             };
             let parsed: PromoteReq = match serde_json::from_slice(&body) {
                 Ok(v) => v,
-                Err(e) => return error_response(StatusCode::BAD_REQUEST, "invalid-json", &e.to_string(), false),
+                Err(e) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid-json",
+                        &e.to_string(),
+                        false,
+                    )
+                }
             };
 
             let snap = self.store.snapshot();
             let Some(inc) = snap.incarnations.get(&parsed.machine_id).cloned() else {
-                return error_response(StatusCode::NOT_FOUND, "not-found", "machine_id not registered", false);
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    "machine_id not registered",
+                    false,
+                );
             };
             // Pre-validate candidate state BEFORE cancelling the active epoch's token!
             // Prevents a failed promotion (e.g. QUARANTINED / REVOKED / FENCED candidate)
@@ -831,7 +934,8 @@ impl HostApp {
                         false,
                     );
                 }
-                crate::store::IncarnationState::Revoked | crate::store::IncarnationState::Fenced => {
+                crate::store::IncarnationState::Revoked
+                | crate::store::IncarnationState::Fenced => {
                     return error_response(
                         StatusCode::CONFLICT,
                         "terminal-state",
@@ -878,8 +982,9 @@ impl HostApp {
                         self.cancel_epoch(&inc.workload_id, old_epoch);
                     }
                     self.prune_epoch_tokens(&res.workload_id, res.new_epoch);
-                    self.notify_downstream_fence(&res.workload_id, res.new_epoch).await;
-                    self.audit.record(AuditEvent {
+                    self.notify_downstream_fence(&res.workload_id, res.new_epoch)
+                        .await;
+                    if let Err(e) = self.audit.record(AuditEvent {
                         ts_ms: AuditEvent::now_ms(),
                         req_id: uuid::Uuid::new_v4().to_string(),
                         machine_id: res.machine_id.clone(),
@@ -890,21 +995,35 @@ impl HostApp {
                         decision: "PROMOTED".to_owned(),
                         status: 200,
                         latency_us: 0,
-                    });
-                    let _ = self.audit.flush().await;
+                    }) {
+                        tracing::warn!(error = %e, "failed to enqueue promote audit event");
+                    }
+                    if let Err(e) = self.audit.flush().await {
+                        tracing::warn!(error = %e, "failed to flush promote audit log");
+                    }
                     return json_response(StatusCode::OK, &res, false);
                 }
                 Err(StoreError::StillQuarantined(m)) => {
                     if old_epoch > 0 {
                         self.reset_epoch_token(&inc.workload_id, old_epoch);
                     }
-                    return error_response(StatusCode::CONFLICT, "still-quarantined", &format!("{m} is QUARANTINED"), false);
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        "still-quarantined",
+                        &format!("{m} is QUARANTINED"),
+                        false,
+                    );
                 }
                 Err(StoreError::TerminalState(m, s)) => {
                     if old_epoch > 0 {
                         self.reset_epoch_token(&inc.workload_id, old_epoch);
                     }
-                    return error_response(StatusCode::CONFLICT, "terminal-state", &format!("{m} is {s}"), false);
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        "terminal-state",
+                        &format!("{m} is {s}"),
+                        false,
+                    );
                 }
                 Err(StoreError::NotFound(m)) => {
                     if old_epoch > 0 {
@@ -916,7 +1035,12 @@ impl HostApp {
                     if old_epoch > 0 {
                         self.reset_epoch_token(&inc.workload_id, old_epoch);
                     }
-                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "promote-error", &e.to_string(), false);
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "promote-error",
+                        &e.to_string(),
+                        false,
+                    );
                 }
             }
         }
@@ -933,7 +1057,14 @@ impl HostApp {
             };
             let parsed: RevokeReq = match serde_json::from_slice(&body) {
                 Ok(v) => v,
-                Err(e) => return error_response(StatusCode::BAD_REQUEST, "invalid-json", &e.to_string(), false),
+                Err(e) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid-json",
+                        &e.to_string(),
+                        false,
+                    )
+                }
             };
 
             if let Some(mid) = parsed.machine_id {
@@ -941,7 +1072,8 @@ impl HostApp {
                 if let Some(inc) = snap.incarnations.get(&mid).cloned() {
                     // Only cancel the target machine's own active epoch — revoking a STANDBY or
                     // QUARANTINED child must NEVER disrupt the workload's ACTIVE parent!
-                    let is_active = inc.state == crate::store::IncarnationState::Active && inc.epoch > 0;
+                    let is_active =
+                        inc.state == crate::store::IncarnationState::Active && inc.epoch > 0;
                     if is_active {
                         self.cancel_epoch(&inc.workload_id, inc.epoch);
                     }
@@ -949,18 +1081,30 @@ impl HostApp {
                     let _wg = lock.write().await;
                     match self.store.revoke_machine(&mid) {
                         Ok(res) => {
-                            let _ = self.audit.flush().await;
+                            if let Err(e) = self.audit.flush().await {
+                                tracing::warn!(error = %e, "failed to flush revoke-machine audit log");
+                            }
                             return json_response(StatusCode::OK, &res, false);
                         }
                         Err(e) => {
                             if is_active {
                                 self.reset_epoch_token(&inc.workload_id, inc.epoch);
                             }
-                            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "revoke-error", &e.to_string(), false);
+                            return error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "revoke-error",
+                                &e.to_string(),
+                                false,
+                            );
                         }
                     }
                 } else {
-                    return error_response(StatusCode::NOT_FOUND, "not-found", "machine_id not found", false);
+                    return error_response(
+                        StatusCode::NOT_FOUND,
+                        "not-found",
+                        "machine_id not found",
+                        false,
+                    );
                 }
             } else if let Some(pid) = parsed.point_id {
                 // Lock-and-revalidate convergence loop: closes the discovery-to-lock race so
@@ -977,10 +1121,16 @@ impl HostApp {
                             for (wl, ep) in &cancelled_epochs {
                                 self.reset_epoch_token(wl, *ep);
                             }
-                            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "revoke-error", &e.to_string(), false);
+                            return error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "revoke-error",
+                                &e.to_string(),
+                                false,
+                            );
                         }
                     };
-                    let target_wls: Vec<String> = affected.iter().map(|(wl, _)| wl.clone()).collect();
+                    let target_wls: Vec<String> =
+                        affected.iter().map(|(wl, _)| wl.clone()).collect();
                     if target_wls == locked_wls {
                         for (wl, active_ep) in &affected {
                             if let Some(ep) = active_ep {
@@ -1003,7 +1153,8 @@ impl HostApp {
                             }
                         }
                     }
-                    let locks: Vec<_> = locked_wls.iter().map(|wl| self.workload_lock(wl)).collect();
+                    let locks: Vec<_> =
+                        locked_wls.iter().map(|wl| self.workload_lock(wl)).collect();
                     for l in locks {
                         guards.push(l.write_owned().await);
                     }
@@ -1012,7 +1163,9 @@ impl HostApp {
                 match self.store.revoke_point(&pid) {
                     Ok(res) => {
                         drop(guards);
-                        let _ = self.audit.flush().await;
+                        if let Err(e) = self.audit.flush().await {
+                            tracing::warn!(error = %e, "failed to flush revoke-point audit log");
+                        }
                         return json_response(StatusCode::OK, &res, false);
                     }
                     Err(e) => {
@@ -1021,11 +1174,21 @@ impl HostApp {
                                 self.reset_epoch_token(wl, *ep);
                             }
                         }
-                        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "revoke-error", &e.to_string(), false);
+                        return error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "revoke-error",
+                            &e.to_string(),
+                            false,
+                        );
                     }
                 }
             } else {
-                return error_response(StatusCode::BAD_REQUEST, "missing-target", "provide machine_id or point_id", false);
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "missing-target",
+                    "provide machine_id or point_id",
+                    false,
+                );
             }
         }
 
@@ -1041,18 +1204,39 @@ impl HostApp {
             };
             let parsed: LineageReq = match serde_json::from_slice(&body) {
                 Ok(v) => v,
-                Err(e) => return error_response(StatusCode::BAD_REQUEST, "invalid-json", &e.to_string(), false),
+                Err(e) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid-json",
+                        &e.to_string(),
+                        false,
+                    )
+                }
             };
             match self
                 .store
                 .record_point_lineage(&parsed.point_id, &parsed.source_machine_id)
             {
-                Ok(()) => return json_response(StatusCode::OK, &serde_json::json!({"ok": true}), false),
-                Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "lineage-error", &e.to_string(), false),
+                Ok(()) => {
+                    return json_response(StatusCode::OK, &serde_json::json!({"ok": true}), false)
+                }
+                Err(e) => {
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "lineage-error",
+                        &e.to_string(),
+                        false,
+                    )
+                }
             }
         }
 
-        error_response(StatusCode::NOT_FOUND, "not-found", "unknown admin endpoint", false)
+        error_response(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "unknown admin endpoint",
+            false,
+        )
     }
 
     pub async fn serve_data(self, listener: TcpListener) -> Result<()> {
@@ -1103,12 +1287,20 @@ fn json_response<T: Serialize>(status: StatusCode, body: &T, close: bool) -> Res
         .status(status)
         .header("content-type", "application/json");
     if close {
-        b = b.header(HeaderName::from_static("connection"), HeaderValue::from_static("close"));
+        b = b.header(
+            HeaderName::from_static("connection"),
+            HeaderValue::from_static("close"),
+        );
     }
     b.body(Full::new(Bytes::from(bytes))).unwrap()
 }
 
-fn error_response(status: StatusCode, code: &str, message: &str, close: bool) -> Response<Full<Bytes>> {
+fn error_response(
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    close: bool,
+) -> Response<Full<Bytes>> {
     let payload = serde_json::json!({
         "error": code,
         "message": message,
@@ -1119,7 +1311,10 @@ fn error_response(status: StatusCode, code: &str, message: &str, close: bool) ->
         .header("content-type", "application/json")
         .header("x-cordon-error", code);
     if close {
-        b = b.header(HeaderName::from_static("connection"), HeaderValue::from_static("close"));
+        b = b.header(
+            HeaderName::from_static("connection"),
+            HeaderValue::from_static("close"),
+        );
     }
     b.body(Full::new(Bytes::from(bytes))).unwrap()
 }
