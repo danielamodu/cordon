@@ -13,9 +13,7 @@ pub mod mock_worker {
     use cordon_proto::cordon::guest::InspectResponse;
     use cordon_proto::virtax::cluster::hosted_call_request;
     use cordon_proto::virtax::cluster::hosted_server::{Hosted, HostedServer};
-    use cordon_proto::virtax::cluster::{
-        HostedCallRequest, HostedChunk, Placed, WhoIsRequest,
-    };
+    use cordon_proto::virtax::cluster::{HostedCallRequest, HostedChunk, Placed, WhoIsRequest};
     use futures::{Stream, StreamExt};
     use prost::Message;
     use tokio::net::TcpListener;
@@ -81,8 +79,7 @@ pub mod mock_worker {
             }
         }
 
-        type CallStream =
-            Pin<Box<dyn Stream<Item = Result<HostedChunk, Status>> + Send + 'static>>;
+        type CallStream = Pin<Box<dyn Stream<Item = Result<HostedChunk, Status>> + Send + 'static>>;
 
         async fn call(
             &self,
@@ -106,7 +103,9 @@ pub mod mock_worker {
             let chunk = HostedChunk {
                 bytes: inspect.encode_to_vec(),
             };
-            Ok(Response::new(Box::pin(futures::stream::iter(vec![Ok(chunk)]))))
+            Ok(Response::new(Box::pin(futures::stream::iter(vec![Ok(
+                chunk,
+            )]))))
         }
     }
 

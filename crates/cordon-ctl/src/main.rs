@@ -75,7 +75,9 @@ async fn main() -> Result<()> {
         } => {
             let resp = client
                 .post(format!("{base}/admin/lineage"))
-                .json(&serde_json::json!({ "point_id": point, "source_machine_id": source_machine }))
+                .json(
+                    &serde_json::json!({ "point_id": point, "source_machine_id": source_machine }),
+                )
                 .send()
                 .await?;
             print_response(resp).await?;

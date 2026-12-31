@@ -20,7 +20,10 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 
 #[derive(Parser)]
-#[command(name = "upstream-ledger", about = "Protected upstream ledger verifying secret + monotonic X-Cordon-Epoch (HTTP or rustls HTTPS)")]
+#[command(
+    name = "upstream-ledger",
+    about = "Protected upstream ledger verifying secret + monotonic X-Cordon-Epoch (HTTP or rustls HTTPS)"
+)]
 struct Args {
     #[arg(long, default_value = "0.0.0.0:8080")]
     listen: SocketAddr,
@@ -60,8 +63,8 @@ fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor> {
         .collect::<std::result::Result<_, _>>()
         .context("parsing TLS cert PEM")?;
 
-    let key_file = File::open(key_path)
-        .with_context(|| format!("opening TLS key {}", key_path.display()))?;
+    let key_file =
+        File::open(key_path).with_context(|| format!("opening TLS key {}", key_path.display()))?;
     let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
         .context("parsing TLS key PEM")?
         .context("no private key found in PEM")?;
@@ -89,7 +92,11 @@ async fn main() -> Result<()> {
     };
 
     let listener = TcpListener::bind(args.listen).await?;
-    let proto = if tls_acceptor.is_some() { "https" } else { "http" };
+    let proto = if tls_acceptor.is_some() {
+        "https"
+    } else {
+        "http"
+    };
     println!("upstream-ledger listening on {proto}://{}", args.listen);
 
     loop {
@@ -249,7 +256,10 @@ async fn handle(
         return json_resp(StatusCode::OK, &entry);
     }
 
-    json_resp(StatusCode::NOT_FOUND, &serde_json::json!({"error": "not-found"}))
+    json_resp(
+        StatusCode::NOT_FOUND,
+        &serde_json::json!({"error": "not-found"}),
+    )
 }
 
 fn json_resp<T: Serialize>(status: StatusCode, body: &T) -> Response<Full<Bytes>> {

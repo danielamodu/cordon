@@ -65,9 +65,8 @@ async fn main() -> Result<()> {
 
     let args = parse_args()?;
     let cfg = HostConfig::load_file(&args.config)?;
-    let data_dir = PathBuf::from(
-        std::env::var("VIRTAX_DATA").unwrap_or_else(|_| "./cordon-data".to_owned()),
-    );
+    let data_dir =
+        PathBuf::from(std::env::var("VIRTAX_DATA").unwrap_or_else(|_| "./cordon-data".to_owned()));
     let store = Store::open(&data_dir.join("cordon.db"))?;
     let audit = AuditLogger::start(data_dir.join("audit.jsonl"));
 

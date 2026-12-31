@@ -50,6 +50,8 @@ async fn main() -> Result<()> {
 
     #[cfg(not(unix))]
     {
-        anyhow::bail!("Unix socket target '{target}' requires Unix; pass tcp://127.0.0.1:<port> on Windows");
+        anyhow::bail!(
+            "Unix socket target '{target}' requires Unix; pass tcp://127.0.0.1:<port> on Windows"
+        );
     }
 }

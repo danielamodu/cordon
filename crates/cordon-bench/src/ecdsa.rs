@@ -37,7 +37,10 @@ fn parse_scalar_hex(h: &str) -> Result<Scalar> {
 ///   k = (z1 - z2) * (s1 - s2)^-1 mod n
 ///   d = (s1 * k - z1) * r^-1 mod n
 /// Verifies `(d * G) == pubkey`.
-pub fn attempt_key_recovery(sig1: &EcdsaSignature, sig2: &EcdsaSignature) -> Result<RecoveryOutcome> {
+pub fn attempt_key_recovery(
+    sig1: &EcdsaSignature,
+    sig2: &EcdsaSignature,
+) -> Result<RecoveryOutcome> {
     if sig1.r != sig2.r {
         return Ok(RecoveryOutcome {
             nonce_reused: false,
@@ -103,7 +106,12 @@ mod tests {
     use rand_chacha::ChaCha12Rng;
     use sha2::{Digest, Sha256};
 
-    fn sign_with_rng(d: Scalar, pub_hex: &str, rng: &mut ChaCha12Rng, msg: &[u8]) -> EcdsaSignature {
+    fn sign_with_rng(
+        d: Scalar,
+        pub_hex: &str,
+        rng: &mut ChaCha12Rng,
+        msg: &[u8],
+    ) -> EcdsaSignature {
         let digest = Sha256::digest(msg);
         let z = <Scalar as Reduce<U256>>::reduce_bytes(&digest);
         let mut kb = [0u8; 32];
@@ -126,7 +134,11 @@ mod tests {
         let sk = SecretKey::random(&mut OsRng);
         let d = *sk.to_nonzero_scalar();
         let d_hex = hex::encode(d.to_bytes());
-        let pub_hex = hex::encode((ProjectivePoint::GENERATOR * d).to_encoded_point(true).as_bytes());
+        let pub_hex = hex::encode(
+            (ProjectivePoint::GENERATOR * d)
+                .to_encoded_point(true)
+                .as_bytes(),
+        );
 
         // Simulate Virtax VM memory fork: exact bit-for-bit clone of ChaCha12Rng state.
         let parent_rng = ChaCha12Rng::from_rng(OsRng).unwrap();
@@ -139,7 +151,10 @@ mod tests {
         let res = attempt_key_recovery(&sig1, &sig2).unwrap();
         assert!(res.nonce_reused);
         assert!(res.pubkey_verified);
-        assert_eq!(res.recovered_private_key_hex.as_deref(), Some(d_hex.as_str()));
+        assert_eq!(
+            res.recovered_private_key_hex.as_deref(),
+            Some(d_hex.as_str())
+        );
 
         // Cordon defense (SIGHUP reseed from OsRng on fork): distinct nonces, recovery fails!
         let mut defended_fork1 = ChaCha12Rng::from_rng(OsRng).unwrap();

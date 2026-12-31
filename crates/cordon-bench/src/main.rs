@@ -15,7 +15,10 @@ use cordon_proto::virtax::cluster::Placed;
 use cordon_proto::AttestRequest;
 
 #[derive(Parser)]
-#[command(name = "cordon-bench", about = "Adversarial correctness & benchmark harness for Cordon")]
+#[command(
+    name = "cordon-bench",
+    about = "Adversarial correctness & benchmark harness for Cordon"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: BenchCmd,
@@ -241,8 +244,12 @@ async fn run_local_fence(total_requests: usize) -> Result<()> {
                 .await
             {
                 match resp.status().as_u16() {
-                    200 => { p_ok.fetch_add(1, Ordering::Relaxed); }
-                    409 | 403 => { p_f.fetch_add(1, Ordering::Relaxed); }
+                    200 => {
+                        p_ok.fetch_add(1, Ordering::Relaxed);
+                    }
+                    409 | 403 => {
+                        p_f.fetch_add(1, Ordering::Relaxed);
+                    }
                     _ => {}
                 }
             }
@@ -263,8 +270,12 @@ async fn run_local_fence(total_requests: usize) -> Result<()> {
                 .await
             {
                 match resp.status().as_u16() {
-                    200 => { c_ok.fetch_add(1, Ordering::Relaxed); }
-                    409 => { c_st.fetch_add(1, Ordering::Relaxed); }
+                    200 => {
+                        c_ok.fetch_add(1, Ordering::Relaxed);
+                    }
+                    409 => {
+                        c_st.fetch_add(1, Ordering::Relaxed);
+                    }
                     _ => {}
                 }
             }

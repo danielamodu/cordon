@@ -456,7 +456,10 @@ impl Store {
     }
 
     /// Permanently revoke a specific machine incarnation.
-    pub fn revoke_machine(&self, machine_id: &str) -> std::result::Result<RevokeResult, StoreError> {
+    pub fn revoke_machine(
+        &self,
+        machine_id: &str,
+    ) -> std::result::Result<RevokeResult, StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -490,7 +493,10 @@ impl Store {
     /// Resolve which workloads are actually descended from `point_id`, returning sorted
     /// `(workload_id, active_epoch_if_active_machine_is_affected)` pairs so `revoke_point`
     /// never locks or cancels unrelated workloads (nor an unaffected active parent).
-    pub fn affected_active_epochs_for_point(&self, point_id: &str) -> Result<Vec<(String, Option<u64>)>> {
+    pub fn affected_active_epochs_for_point(
+        &self,
+        point_id: &str,
+    ) -> Result<Vec<(String, Option<u64>)>> {
         let conn = self.conn.lock().unwrap();
         let mut points_seen = HashSet::new();
         let mut machines_seen = HashSet::new();
@@ -501,13 +507,16 @@ impl Store {
             if !points_seen.insert(pt.clone()) {
                 continue;
             }
-            let mut stmt = conn.prepare("SELECT machine_id FROM incarnations WHERE from_point = ?1")?;
+            let mut stmt =
+                conn.prepare("SELECT machine_id FROM incarnations WHERE from_point = ?1")?;
             let rows = stmt.query_map(params![pt], |r| r.get::<_, String>(0))?;
             let children: Vec<String> = rows.collect::<std::result::Result<Vec<_>, _>>()?;
             drop(stmt);
             for m in children {
                 if machines_seen.insert(m.clone()) {
-                    let mut pstmt = conn.prepare("SELECT point_id FROM point_lineage WHERE source_machine_id = ?1")?;
+                    let mut pstmt = conn.prepare(
+                        "SELECT point_id FROM point_lineage WHERE source_machine_id = ?1",
+                    )?;
                     let prows = pstmt.query_map(params![m], |r| r.get::<_, String>(0))?;
                     for child_pt in prows {
                         queue.push_back(child_pt?);
@@ -893,7 +902,8 @@ mod tests {
     }
 
     fn temp_db(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("cordon-test-{}-{}", name, uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("cordon-test-{}-{}", name, uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("cordon.db")
     }
@@ -919,7 +929,10 @@ mod tests {
         let c = placed("mch_child", "ledger", Some("pnt_1"));
         let inc_c = store.register_or_get(&c, false).unwrap();
         assert_eq!(inc_c.state, IncarnationState::Quarantined);
-        assert_eq!(store.authorize_request("mch_child", true), AuthDecision::Quarantined);
+        assert_eq!(
+            store.authorize_request("mch_child", true),
+            AuthDecision::Quarantined
+        );
         assert!(matches!(
             store.promote("mch_child"),
             Err(StoreError::StillQuarantined(_))
@@ -1002,13 +1015,22 @@ mod tests {
         let rev = store.revoke_point("pnt_1").unwrap();
         assert_eq!(rev.revoked_machines, vec!["mch_c1", "mch_gc"]);
         assert_eq!(rev.revoked_points, vec!["pnt_1", "pnt_2"]);
-        assert_eq!(store.authorize_request("mch_c1", true), AuthDecision::Revoked);
-        assert_eq!(store.authorize_request("mch_gc", true), AuthDecision::Revoked);
+        assert_eq!(
+            store.authorize_request("mch_c1", true),
+            AuthDecision::Revoked
+        );
+        assert_eq!(
+            store.authorize_request("mch_gc", true),
+            AuthDecision::Revoked
+        );
 
         // Late fork created AFTER revocation from pnt_1 -> immediately REVOKED!
         let inc_late = store.register_or_get(&late, false).unwrap();
         assert_eq!(inc_late.state, IncarnationState::Revoked);
-        assert_eq!(store.authorize_request("mch_late", true), AuthDecision::Revoked);
+        assert_eq!(
+            store.authorize_request("mch_late", true),
+            AuthDecision::Revoked
+        );
         assert!(matches!(
             store.attest(&late, "{}", OnForkPolicy::Standby),
             Err(StoreError::TerminalState(_, _))
@@ -1027,7 +1049,9 @@ mod tests {
         // Machine A is active and captures pnt_a_early + pnt_from_a_for_b (recorded at capture time).
         store.register_or_get(&a, false).unwrap();
         store.record_point_lineage("pnt_a_early", "mch_a").unwrap();
-        store.record_point_lineage("pnt_from_a_for_b", "mch_a").unwrap();
+        store
+            .record_point_lineage("pnt_from_a_for_b", "mch_a")
+            .unwrap();
 
         // Machine B forks from pnt_from_a_for_b and is promoted to ACTIVE (Epoch 2).
         store.attest(&b, "{}", OnForkPolicy::Standby).unwrap();
@@ -1035,7 +1059,9 @@ mod tests {
 
         // Later, while Machine B is ACTIVE, a descendant of pnt_a_early registers.
         // register_or_get MUST NOT overwrite or misattribute pnt_a_early to Machine B!
-        store.attest(&late_from_a, "{}", OnForkPolicy::Standby).unwrap();
+        store
+            .attest(&late_from_a, "{}", OnForkPolicy::Standby)
+            .unwrap();
 
         // Revoking pnt_from_a_for_b (Machine B's branch) MUST NOT revoke mch_late_from_a!
         let rev_b = store.revoke_point("pnt_from_a_for_b").unwrap();

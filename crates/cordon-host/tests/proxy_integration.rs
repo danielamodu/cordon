@@ -143,7 +143,9 @@ async fn proxy_integration_enforces_quarantine_standby_fencing_and_secret_inject
         ..Default::default()
     };
 
-    let ch = connect_worker(&format!("tcp://{worker_addr}")).await.unwrap();
+    let ch = connect_worker(&format!("tcp://{worker_addr}"))
+        .await
+        .unwrap();
     let app = HostApp::new(store, cfg, HostedClient::new(ch), audit, true).unwrap();
 
     let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -177,10 +179,16 @@ async fn proxy_integration_enforces_quarantine_standby_fencing_and_secret_inject
     {
         let log = seen.lock().unwrap();
         assert_eq!(log.len(), 1);
-        assert_eq!(log[0].auth.as_deref(), Some("Bearer SENTINEL_CORDON_PROXY_9999"));
+        assert_eq!(
+            log[0].auth.as_deref(),
+            Some("Bearer SENTINEL_CORDON_PROXY_9999")
+        );
         assert_eq!(log[0].cordon_machine.as_deref(), Some("mch_parent"));
         assert_eq!(log[0].cordon_epoch.as_deref(), Some("1"));
-        assert_eq!(log[0].forged_header, None, "forged X-Cordon-* must be stripped");
+        assert_eq!(
+            log[0].forged_header, None,
+            "forged X-Cordon-* must be stripped"
+        );
     }
 
     // 2. Forked child hits /proxy/ledger BEFORE attestation -> 423 Locked (QUARANTINED).
@@ -263,7 +271,10 @@ async fn proxy_integration_enforces_quarantine_standby_fencing_and_secret_inject
         .unwrap();
     assert_eq!(r_standby.status().as_u16(), 409);
     assert_eq!(
-        r_standby.headers().get("x-cordon-error").and_then(|v| v.to_str().ok()),
+        r_standby
+            .headers()
+            .get("x-cordon-error")
+            .and_then(|v| v.to_str().ok()),
         Some("standby-not-promoted")
     );
 
@@ -285,7 +296,10 @@ async fn proxy_integration_enforces_quarantine_standby_fencing_and_secret_inject
         .unwrap();
     assert_eq!(r_fenced.status().as_u16(), 409);
     assert_eq!(
-        r_fenced.headers().get("x-cordon-error").and_then(|v| v.to_str().ok()),
+        r_fenced
+            .headers()
+            .get("x-cordon-error")
+            .and_then(|v| v.to_str().ok()),
         Some("stale-epoch")
     );
 
@@ -347,10 +361,18 @@ async fn proxy_regression_autopromote_terminal_failure_and_concurrent_point_revo
 
     let mock_worker = MockHosted::new();
     mock_worker.register("10.64.9.2", make_placed("mch_ap_parent", "wl-ap", None));
-    mock_worker.register("10.64.9.3", make_placed("mch_ap_revoked", "wl-ap", Some("pnt_ap_1")));
-    mock_worker.register("10.64.9.4", make_placed("mch_ap_child2", "wl-ap", Some("pnt_ap_2")));
+    mock_worker.register(
+        "10.64.9.3",
+        make_placed("mch_ap_revoked", "wl-ap", Some("pnt_ap_1")),
+    );
+    mock_worker.register(
+        "10.64.9.4",
+        make_placed("mch_ap_child2", "wl-ap", Some("pnt_ap_2")),
+    );
     let (worker_addr, worker_handle) = mock_worker.spawn_tcp().await;
-    let ch = connect_worker(&format!("tcp://{worker_addr}")).await.unwrap();
+    let ch = connect_worker(&format!("tcp://{worker_addr}"))
+        .await
+        .unwrap();
     let worker_client = HostedClient::new(ch);
 
     let tmp = std::env::temp_dir().join(format!("cordon-ap-reg-{}", uuid::Uuid::new_v4()));
@@ -546,7 +568,9 @@ async fn proxy_integration_hung_upstream_does_not_deadlock_promote() {
         ..Default::default()
     };
 
-    let ch = connect_worker(&format!("tcp://{worker_addr}")).await.unwrap();
+    let ch = connect_worker(&format!("tcp://{worker_addr}"))
+        .await
+        .unwrap();
     let app = HostApp::new(store, cfg, HostedClient::new(ch), audit, true).unwrap();
     let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let data_addr = data_listener.local_addr().unwrap();
@@ -656,14 +680,25 @@ async fn proxy_regression_p1_isolation_failed_promote_standby_revoke_point_revok
     let mock_worker = MockHosted::new();
     // Workload A: parent (10.64.1.2), quarantined child q (10.64.1.3), standby child s (10.64.1.4)
     mock_worker.register("10.64.1.2", make_placed("mch_a_parent", "wl-a", None));
-    mock_worker.register("10.64.1.3", make_placed("mch_a_quar", "wl-a", Some("pnt_a_q")));
-    mock_worker.register("10.64.1.4", make_placed("mch_a_standby", "wl-a", Some("pnt_a_s")));
-    mock_worker.register("10.64.1.5", make_placed("mch_a_prom", "wl-a", Some("pnt_a_p")));
+    mock_worker.register(
+        "10.64.1.3",
+        make_placed("mch_a_quar", "wl-a", Some("pnt_a_q")),
+    );
+    mock_worker.register(
+        "10.64.1.4",
+        make_placed("mch_a_standby", "wl-a", Some("pnt_a_s")),
+    );
+    mock_worker.register(
+        "10.64.1.5",
+        make_placed("mch_a_prom", "wl-a", Some("pnt_a_p")),
+    );
     // Workload B: independent active parent (10.64.2.2)
     mock_worker.register("10.64.2.2", make_placed("mch_b_parent", "wl-b", None));
 
     let (worker_addr, worker_handle) = mock_worker.spawn_tcp().await;
-    let ch = connect_worker(&format!("tcp://{worker_addr}")).await.unwrap();
+    let ch = connect_worker(&format!("tcp://{worker_addr}"))
+        .await
+        .unwrap();
     let worker_client = HostedClient::new(ch);
 
     let tmp = std::env::temp_dir().join(format!("cordon-p1-reg-{}", uuid::Uuid::new_v4()));
@@ -1009,13 +1044,18 @@ async fn proxy_regression_downstream_fence_rejects_already_received_paused_stale
     };
 
     let mock_worker = MockHosted::new();
-    mock_worker.register("10.64.8.2", make_placed("mch_f_parent", "wl-fence-push", None));
+    mock_worker.register(
+        "10.64.8.2",
+        make_placed("mch_f_parent", "wl-fence-push", None),
+    );
     mock_worker.register(
         "10.64.8.3",
         make_placed("mch_f_child", "wl-fence-push", Some("pnt_f_1")),
     );
     let (worker_addr, worker_handle) = mock_worker.spawn_tcp().await;
-    let ch = connect_worker(&format!("tcp://{worker_addr}")).await.unwrap();
+    let ch = connect_worker(&format!("tcp://{worker_addr}"))
+        .await
+        .unwrap();
     let worker_client = HostedClient::new(ch);
 
     let tmp = std::env::temp_dir().join(format!("cordon-fence-push-{}", uuid::Uuid::new_v4()));

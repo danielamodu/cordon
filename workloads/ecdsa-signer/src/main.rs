@@ -59,8 +59,7 @@ impl SignerState {
     fn new() -> Self {
         let sk = SecretKey::random(&mut OsRng);
         let secret_scalar = *sk.to_nonzero_scalar();
-        let pubkey = (ProjectivePoint::GENERATOR * secret_scalar)
-            .to_encoded_point(true);
+        let pubkey = (ProjectivePoint::GENERATOR * secret_scalar).to_encoded_point(true);
         let pubkey_hex = hex::encode(pubkey.as_bytes());
         let rng = ChaCha12Rng::from_rng(OsRng).expect("OsRng seed");
         Self {
@@ -147,10 +146,9 @@ async fn main() -> Result<()> {
                     let method = req.method().clone();
                     let path = req.uri().path().to_owned();
                     if method == Method::GET && path == "/pubkey" {
-                        let body = serde_json::to_vec(
-                            &serde_json::json!({ "pubkey": st.pubkey_hex }),
-                        )
-                        .unwrap();
+                        let body =
+                            serde_json::to_vec(&serde_json::json!({ "pubkey": st.pubkey_hex }))
+                                .unwrap();
                         return Ok::<_, Infallible>(
                             Response::builder()
                                 .status(StatusCode::OK)

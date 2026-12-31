@@ -1,6 +1,6 @@
-use anyhow::Result;
 #[cfg(not(unix))]
 use anyhow::anyhow;
+use anyhow::Result;
 use tonic::transport::{Channel, Endpoint};
 
 /// Connect to the Virtax worker `Hosted` gRPC service.
@@ -10,9 +10,7 @@ use tonic::transport::{Channel, Endpoint};
 /// - `unix:/path/to/socket` or raw filesystem path `/path/to/socket` (`#[cfg(unix)]`; Virtax production)
 pub async fn connect_worker(target: &str) -> Result<Channel> {
     if target.starts_with("http://") || target.starts_with("https://") {
-        let ch = Endpoint::from_shared(target.to_owned())?
-            .connect()
-            .await?;
+        let ch = Endpoint::from_shared(target.to_owned())?.connect().await?;
         return Ok(ch);
     }
     if let Some(addr) = target.strip_prefix("tcp://") {
