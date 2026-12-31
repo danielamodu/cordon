@@ -149,6 +149,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
 # 3. Run the 1,000-request concurrent fencing + SIGKILL crash-recovery harness
+cargo build --bin cordon-host --bin upstream-ledger
 cargo run -p cordon-bench -- fence --local --requests 1000
 ```
 

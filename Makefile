@@ -10,6 +10,7 @@ clippy:
 	cargo clippy --workspace --all-targets -- -D warnings
 
 fence-local:
+	cargo build --bin cordon-host --bin upstream-ledger
 	cargo run -p cordon-bench -- fence --local --requests 1000
 
 ## One-command live bootstrap on a fresh Linux KVM host (preflight -> Virtax 0.1.28 -> build/push -> deploy -> smoke check)
