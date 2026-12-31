@@ -1231,35 +1231,69 @@ impl HostApp {
             };
             let lock = self.workload_lock(&parsed.workload_id);
             let _wg = lock.write().await;
+
+            // 1. Verify target is actually pending BEFORE recording any audit event.
+            let target_is_pending = self
+                .store
+                .snapshot()
+                .pending_downstream_fences
+                .get(&parsed.workload_id)
+                .map(|pf| pf.required_targets.contains(&target))
+                .unwrap_or(false);
+            if !target_is_pending {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "target-not-pending",
+                    "specified target is not present in workload's pending fence outbox",
+                    false,
+                );
+            }
+
+            // 2. Durably persist the retirement audit event BEFORE mutating the outbox.
+            // If audit enqueue or fsync fails, the outbox is untouched and the workload remains blocked!
+            let audit_req_id = uuid::Uuid::new_v4().to_string();
+            if let Err(e) = self.audit.record(AuditEvent {
+                ts_ms: AuditEvent::now_ms(),
+                req_id: audit_req_id.clone(),
+                machine_id: "admin".to_owned(),
+                from_point: None,
+                workload_id: parsed.workload_id.clone(),
+                epoch: 0,
+                route: format!("/admin/fence-retire:{}", parsed.route_name),
+                decision: format!("FENCE_TARGET_RETIRED:{}", parsed.reason.trim()),
+                status: 200,
+                latency_us: 0,
+            }) {
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "audit-enqueue-failed",
+                    &format!("refusing fence retirement without durable audit record: {e}"),
+                    false,
+                );
+            }
+            if let Err(e) = self.audit.flush().await {
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "audit-persistence-failed",
+                    &format!("refusing fence retirement because audit persistence failed: {e}"),
+                    false,
+                );
+            }
+
+            // 3. Audit event is now durably synced on disk -> commit target retirement in SQLite.
             match self
                 .store
                 .retire_pending_fence_target(&parsed.workload_id, &target)
             {
                 Ok(Some(remaining)) => {
-                    if let Err(e) = self.audit.record(AuditEvent {
-                        ts_ms: AuditEvent::now_ms(),
-                        req_id: uuid::Uuid::new_v4().to_string(),
-                        machine_id: "admin".to_owned(),
-                        from_point: None,
-                        workload_id: parsed.workload_id.clone(),
-                        epoch: 0,
-                        route: format!("/admin/fence-retire:{}", parsed.route_name),
-                        decision: format!("FENCE_TARGET_RETIRED:{}", parsed.reason.trim()),
-                        status: 200,
-                        latency_us: 0,
-                    }) {
-                        tracing::warn!(error = %e, "failed to enqueue fence-retire audit event");
-                    }
-                    if let Err(e) = self.audit.flush().await {
-                        tracing::warn!(error = %e, "failed to flush fence-retire audit log");
-                    }
                     return json_response(
                         StatusCode::OK,
                         &serde_json::json!({
                             "ok": true,
                             "workload_id": parsed.workload_id,
                             "retired": target,
-                            "remaining_targets": remaining
+                            "remaining_targets": remaining,
+                            "audit_req_id": audit_req_id
                         }),
                         false,
                     );

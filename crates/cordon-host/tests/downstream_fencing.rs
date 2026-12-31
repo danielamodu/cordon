@@ -1498,3 +1498,201 @@ async fn adversarial_strict_fence_response_contract_rejects_malformed_or_incompl
     w_h.abort();
     srv.abort();
 }
+
+#[tokio::test]
+async fn adversarial_fence_retire_fails_safely_on_audit_enqueue_and_flush_failure_then_recovers() {
+    let (up_addr, up, up_h) = ControllableUpstream::spawn().await;
+
+    let make_cfg = || {
+        let mut routes = HashMap::new();
+        routes.insert(
+            "ledger".to_owned(),
+            RouteConfig {
+                upstream: format!("http://{up_addr}"),
+                fenced: true,
+                secret_header: None,
+                secret_env: None,
+                secret_prefix: None,
+                require_label: None,
+                fence_url: Some(format!("http://{up_addr}/fence")),
+            },
+        );
+        HostConfig {
+            require_attest: false,
+            verify_guest_call: false,
+            upstream_timeout_ms: 500,
+            routes,
+            ..Default::default()
+        }
+    };
+
+    let mock = MockHosted::new();
+    mock.register("10.76.0.2", make_placed("mch_rt_p", "wl-ret-audit", None));
+    mock.register(
+        "10.76.0.3",
+        make_placed("mch_rt_c", "wl-ret-audit", Some("pnt_rt")),
+    );
+    let (w_addr, w_h) = mock.spawn_tcp().await;
+    let tmp = std::env::temp_dir().join(format!("cordon-ret-audit-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db_path = tmp.join("cordon.db");
+    let audit_path = tmp.join("audit.jsonl");
+
+    // Block audit_path by creating a directory at that exact path (simulates audit disk/flush failure).
+    std::fs::create_dir_all(&audit_path).unwrap();
+
+    let ch = connect_worker(&format!("tcp://{w_addr}")).await.unwrap();
+    let audit = AuditLogger::start_with_limits(audit_path.clone(), 8, 64 * 1024);
+    let app = HostApp::new(
+        Store::open(&db_path).unwrap(),
+        make_cfg(),
+        HostedClient::new(ch),
+        audit.clone(),
+        true,
+    )
+    .unwrap();
+    let dl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d_addr = dl.local_addr().unwrap();
+    let al = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a_addr = al.local_addr().unwrap();
+    let dh = tokio::spawn(app.clone().serve_data(dl));
+    let ah = tokio::spawn(app.clone().serve_admin(al));
+    let client = reqwest::Client::new();
+
+    // Create a pending fence with 1 final target ("ledger") by failing downstream fence (500).
+    let _ = client
+        .get(format!("http://{d_addr}/v1/whoami"))
+        .header("x-cordon-test-peer", "10.76.0.2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .post(format!("http://{d_addr}/v1/attest"))
+            .header("x-cordon-test-peer", "10.76.0.3")
+            .json(&attest_payload("abababababababababababababababab"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    up.fence_status.store(500, Ordering::SeqCst);
+    assert_eq!(
+        client
+            .post(format!("http://{a_addr}/admin/promote"))
+            .json(&serde_json::json!({"machine_id": "mch_rt_c"}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        502
+    );
+
+    let retire_body = serde_json::json!({
+        "workload_id": "wl-ret-audit",
+        "route_name": "ledger",
+        "fence_url": format!("http://{up_addr}/fence"),
+        "reason": "decommissioned ledger"
+    });
+
+    // 1. Audit disk/flush failure on final-target retirement -> MUST return 503, outbox MUST stay intact, writes MUST stay 503!
+    let r_flush_fail = client
+        .post(format!("http://{a_addr}/admin/fence-retire"))
+        .json(&retire_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_flush_fail.status().as_u16(), 503);
+    assert!(r_flush_fail
+        .text()
+        .await
+        .unwrap()
+        .contains("audit-persistence-failed"));
+    assert_eq!(app.store.pending_downstream_fences().len(), 1);
+    assert_eq!(
+        client
+            .post(format!("http://{d_addr}/proxy/ledger/write"))
+            .header("x-cordon-test-peer", "10.76.0.3")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        503
+    );
+
+    // 2. Audit enqueue failure (shut down audit logger) -> MUST return 503, outbox MUST stay intact!
+    let _ = audit.shutdown().await;
+    let r_enq_fail = client
+        .post(format!("http://{a_addr}/admin/fence-retire"))
+        .json(&retire_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_enq_fail.status().as_u16(), 503);
+    assert!(r_enq_fail
+        .text()
+        .await
+        .unwrap()
+        .contains("audit-enqueue-failed"));
+    assert_eq!(app.store.pending_downstream_fences().len(), 1);
+
+    dh.abort();
+    ah.abort();
+
+    // 3. Recovery: remove blocking directory at audit_path, restart host with healthy audit logger ->
+    //    retirement succeeds (200), durable audit record exists with matching audit_req_id, and writes unblock!
+    std::fs::remove_dir(&audit_path).unwrap();
+    let ch2 = connect_worker(&format!("tcp://{w_addr}")).await.unwrap();
+    let app2 = HostApp::new(
+        Store::open(&db_path).unwrap(),
+        make_cfg(),
+        HostedClient::new(ch2),
+        AuditLogger::start(audit_path.clone()),
+        true,
+    )
+    .unwrap();
+    let dl2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d_addr2 = dl2.local_addr().unwrap();
+    let al2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a_addr2 = al2.local_addr().unwrap();
+    let dh2 = tokio::spawn(app2.clone().serve_data(dl2));
+    let ah2 = tokio::spawn(app2.clone().serve_admin(al2));
+
+    let r_ok = client
+        .post(format!("http://{a_addr2}/admin/fence-retire"))
+        .json(&retire_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status().as_u16(), 200);
+    let ok_json: serde_json::Value = r_ok.json().await.unwrap();
+    let req_id = ok_json["audit_req_id"].as_str().unwrap();
+    assert!(app2.store.pending_downstream_fences().is_empty());
+
+    // Verify exact durable audit record on disk.
+    let audit_content = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(audit_content.contains(req_id));
+    assert!(audit_content.contains("FENCE_TARGET_RETIRED:decommissioned ledger"));
+
+    // Writes now succeed (200 OK).
+    assert_eq!(
+        client
+            .post(format!("http://{d_addr2}/proxy/ledger/write"))
+            .header("x-cordon-test-peer", "10.76.0.3")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    dh2.abort();
+    ah2.abort();
+    w_h.abort();
+    up_h.abort();
+}
