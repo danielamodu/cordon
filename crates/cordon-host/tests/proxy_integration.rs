@@ -452,3 +452,249 @@ async fn proxy_integration_hung_upstream_does_not_deadlock_promote() {
     worker_handle.abort();
     hung_handle.abort();
 }
+
+#[tokio::test]
+async fn proxy_regression_p1_isolation_failed_promote_standby_revoke_point_revoke_and_slow_body() {
+    use tokio::io::AsyncWriteExt;
+
+    let make_placed = |id: &str, wl: &str, from: Option<&str>| Placed {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        labels: HashMap::from([("cordon.workload".to_owned(), wl.to_owned())]),
+        from: from.map(ToOwned::to_owned),
+        ..Default::default()
+    };
+
+    let (upstream_addr, _seen, upstream_handle) = spawn_mock_upstream().await;
+    let mut routes = HashMap::new();
+    routes.insert(
+        "ledger".to_owned(),
+        RouteConfig {
+            upstream: format!("http://{upstream_addr}"),
+            fenced: true,
+            secret_header: None,
+            secret_env: None,
+            secret_prefix: None,
+            require_label: None,
+        },
+    );
+
+    let cfg = HostConfig {
+        require_attest: false,
+        verify_guest_call: false,
+        promote_drain_ms: 80,
+        upstream_timeout_ms: 3000,
+        routes,
+        ..Default::default()
+    };
+
+    let mock_worker = MockHosted::new();
+    // Workload A: parent (10.64.1.2), quarantined child q (10.64.1.3), standby child s (10.64.1.4)
+    mock_worker.register("10.64.1.2", make_placed("mch_a_parent", "wl-a", None));
+    mock_worker.register("10.64.1.3", make_placed("mch_a_quar", "wl-a", Some("pnt_a_q")));
+    mock_worker.register("10.64.1.4", make_placed("mch_a_standby", "wl-a", Some("pnt_a_s")));
+    mock_worker.register("10.64.1.5", make_placed("mch_a_prom", "wl-a", Some("pnt_a_p")));
+    // Workload B: independent active parent (10.64.2.2)
+    mock_worker.register("10.64.2.2", make_placed("mch_b_parent", "wl-b", None));
+
+    let (worker_addr, worker_handle) = mock_worker.spawn_tcp().await;
+    let ch = connect_worker(&format!("tcp://{worker_addr}")).await.unwrap();
+    let worker_client = HostedClient::new(ch);
+
+    let tmp = std::env::temp_dir().join(format!("cordon-p1-reg-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(&tmp.join("cordon.db")).unwrap();
+    let audit = AuditLogger::start(tmp.join("audit.jsonl"));
+    let app = HostApp::new(store, cfg, worker_client, audit, true).unwrap();
+
+    let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let data_addr = data_listener.local_addr().unwrap();
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let data_handle = tokio::spawn(app.clone().serve_data(data_listener));
+    let admin_handle = tokio::spawn(app.clone().serve_admin(admin_listener));
+
+    let client = reqwest::Client::new();
+
+    // Activate Workload A parent and Workload B parent.
+    assert_eq!(
+        client
+            .post(format!("http://{data_addr}/proxy/ledger/write"))
+            .header("x-cordon-test-peer", "10.64.1.2")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{data_addr}/proxy/ledger/write"))
+            .header("x-cordon-test-peer", "10.64.2.2")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // Register quarantined child (never attested).
+    assert_eq!(
+        client
+            .get(format!("http://{data_addr}/v1/whoami"))
+            .header("x-cordon-test-peer", "10.64.1.3")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // P1 #1: Attempt to promote QUARANTINED child -> 409; active parent A MUST still serve 200 OK!
+    assert_eq!(
+        client
+            .post(format!("http://{admin_addr}/admin/promote"))
+            .json(&serde_json::json!({"machine_id": "mch_a_quar"}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        409
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{data_addr}/proxy/ledger/write"))
+            .header("x-cordon-test-peer", "10.64.1.2")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200,
+        "failed promotion poisoned active parent!"
+    );
+
+    // Attest standby child (10.64.1.4).
+    assert_eq!(
+        client
+            .post(format!("http://{data_addr}/v1/attest"))
+            .header("x-cordon-test-peer", "10.64.1.4")
+            .json(&AttestRequest {
+                new_machine_id_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                sockets_destroyed: 0,
+                signaled_pids: vec![],
+                hook_moment: "HOOK_AFTER_START_FROM_POINT".to_owned(),
+                hygiene_ms: 1,
+                freeze_mode: "cgroup2".to_owned(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // P1 #2: Revoke STANDBY child -> active parent A MUST still serve 200 OK!
+    assert_eq!(
+        client
+            .post(format!("http://{admin_addr}/admin/revoke"))
+            .json(&serde_json::json!({"machine_id": "mch_a_standby"}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{data_addr}/proxy/ledger/write"))
+            .header("x-cordon-test-peer", "10.64.1.2")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200,
+        "revoking standby child disrupted active parent!"
+    );
+
+    // P1 #3: Revoke Point belonging to Workload A -> Workload B MUST remain 100% operational!
+    assert_eq!(
+        client
+            .post(format!("http://{admin_addr}/admin/revoke"))
+            .json(&serde_json::json!({"point_id": "pnt_a_q"}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{data_addr}/proxy/ledger/write"))
+            .header("x-cordon-test-peer", "10.64.2.2")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200,
+        "revoking Workload A's point disrupted unrelated Workload B!"
+    );
+
+    // P1 #4: Slow/stalled request body from parent A MUST NOT block promotion of child (10.64.1.5)!
+    assert_eq!(
+        client
+            .post(format!("http://{data_addr}/v1/attest"))
+            .header("x-cordon-test-peer", "10.64.1.5")
+            .json(&AttestRequest {
+                new_machine_id_hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                sockets_destroyed: 0,
+                signaled_pids: vec![],
+                hook_moment: "HOOK_AFTER_START_FROM_POINT".to_owned(),
+                hygiene_ms: 1,
+                freeze_mode: "cgroup2".to_owned(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let mut slow_sock = tokio::net::TcpStream::connect(data_addr).await.unwrap();
+    slow_sock
+        .write_all(
+            b"POST /proxy/ledger/write HTTP/1.1\r\nHost: localhost\r\nx-cordon-test-peer: 10.64.1.2\r\nContent-Length: 4096\r\n\r\nhello",
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+    let t0 = std::time::Instant::now();
+    let prom = client
+        .post(format!("http://{admin_addr}/admin/promote"))
+        .json(&serde_json::json!({"machine_id": "mch_a_prom"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prom.status().as_u16(), 200);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(500),
+        "slow request body blocked promote for {:?}!",
+        t0.elapsed()
+    );
+    drop(slow_sock);
+
+    data_handle.abort();
+    admin_handle.abort();
+    worker_handle.abort();
+    upstream_handle.abort();
+}
