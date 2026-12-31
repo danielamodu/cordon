@@ -113,9 +113,17 @@ impl Guest for CordonGuestService {
                         old.cancel();
                     }
                     if st.config.freeze_on_capture {
-                        let mode = linux_ops::freeze_workloads();
-                        st.frozen = true;
-                        st.freeze_mode = mode;
+                        match linux_ops::freeze_workloads() {
+                            Ok(mode) => {
+                                st.frozen = true;
+                                st.freeze_mode = mode;
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "BEFORE_CAPTURE freeze verification failed (fail-closed)");
+                                st.frozen = false;
+                                return Ok(Response::new(HookAnswer { done: false }));
+                            }
+                        }
                     }
                     (st.machine_id.clone(), st.config.clone(), st.test_peer_ip.clone())
                 };
@@ -198,8 +206,15 @@ impl Guest for CordonGuestService {
                         old.cancel();
                     }
                     if !st.frozen && st.config.freeze_on_capture {
-                        st.freeze_mode = linux_ops::freeze_workloads();
-                        st.frozen = true;
+                        match linux_ops::freeze_workloads() {
+                            Ok(mode) => {
+                                st.freeze_mode = mode;
+                                st.frozen = true;
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "post-fork freeze verification failed");
+                            }
+                        }
                     }
                     (
                         st.config.clone(),
@@ -305,13 +320,28 @@ impl StatusTrait for CordonGuestService {
         &self,
         _request: Request<InspectRequest>,
     ) -> Result<Response<InspectResponse>, Status> {
-        let st = self.state.lock().unwrap();
+        let (machine_id, mid_path, cached_hash, frozen, hygiene_runs, last_hook) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.machine_id.clone(),
+                st.config.machine_id_path.clone(),
+                st.last_machine_id_hash.clone(),
+                st.frozen,
+                st.hygiene_runs,
+                st.last_hook.clone(),
+            )
+        };
+        // Freshly read `/etc/machine-id` from disk so Inspect verifies live guest state,
+        // not a stale cached string.
+        let live_hash = std::fs::read_to_string(&mid_path)
+            .map(|s| s.trim().to_owned())
+            .unwrap_or(cached_hash);
         Ok(Response::new(InspectResponse {
-            machine_id: st.machine_id.clone(),
-            machine_id_file_hash: st.last_machine_id_hash.clone(),
-            frozen: st.frozen,
-            hygiene_runs: st.hygiene_runs,
-            last_hook: st.last_hook.clone(),
+            machine_id,
+            machine_id_file_hash: live_hash,
+            frozen,
+            hygiene_runs,
+            last_hook,
         }))
     }
 }

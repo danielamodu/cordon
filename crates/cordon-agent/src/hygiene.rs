@@ -157,7 +157,18 @@ pub mod linux_ops {
         }
     }
 
-    pub fn freeze_workloads() -> String {
+    fn is_pid_stopped(pid: i32) -> bool {
+        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+            return true; // Process exited.
+        };
+        status
+            .lines()
+            .find(|l| l.starts_with("State:"))
+            .map(|l| l.contains("\tT") || l.contains("\tt") || l.contains("stopped"))
+            .unwrap_or(false)
+    }
+
+    pub fn freeze_workloads() -> Result<String, String> {
         let pids = discover_workload_pids();
         if let Some(freeze_file) = ensure_cgroup2_workload() {
             let procs_file = format!("{CGROUP_WORKLOAD}/cgroup.procs");
@@ -173,15 +184,14 @@ pub mod linux_ops {
                     }
                     if let Ok(ev) = fs::read_to_string(&events_file) {
                         if ev.lines().any(|l| l.trim() == "frozen 1") {
-                            break;
+                            return Ok("cgroup2".to_owned());
                         }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                return "cgroup2".to_owned();
             }
         }
-        // Convergent multi-pass SIGSTOP fallback (handles fork storms).
+        // Convergent multi-pass SIGSTOP fallback with explicit /proc/<pid>/status verification.
         let mut stopped = HashSet::new();
         for _ in 0..3 {
             let current = discover_workload_pids();
@@ -198,7 +208,14 @@ pub mod linux_ops {
                 break;
             }
         }
-        "sigstop".to_owned()
+        for _ in 0..25 {
+            let remaining = discover_workload_pids();
+            if remaining.iter().all(|&pid| is_pid_stopped(pid)) {
+                return Ok("sigstop".to_owned());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Err("failed to verify workload freeze via cgroup2 or SIGSTOP".to_owned())
     }
 
     pub fn thaw_workloads(mode: &str) {
@@ -215,12 +232,13 @@ pub mod linux_ops {
 
     pub fn signal_workloads(sig: i32) -> Vec<i32> {
         let pids = discover_workload_pids();
-        for &pid in &pids {
-            unsafe {
-                libc::kill(pid, sig);
+        let mut delivered = Vec::new();
+        for pid in pids {
+            if unsafe { libc::kill(pid, sig) } == 0 {
+                delivered.push(pid);
             }
         }
-        pids
+        delivered
     }
 
     /// Destroy stale pre-fork TCP sockets (ESTABLISHED / SYN_SENT) via Linux Netlink `SOCK_DESTROY`.
@@ -327,8 +345,8 @@ pub mod linux_ops {
 
 #[cfg(not(target_os = "linux"))]
 pub mod linux_ops {
-    pub fn freeze_workloads() -> String {
-        "noop-non-linux".to_owned()
+    pub fn freeze_workloads() -> Result<String, String> {
+        Ok("noop-non-linux".to_owned())
     }
     pub fn thaw_workloads(_mode: &str) {}
     pub fn signal_workloads(_sig: i32) -> Vec<i32> {
