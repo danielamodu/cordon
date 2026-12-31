@@ -730,7 +730,7 @@ impl HostApp {
                         );
                     }
                 };
-                if let Err(e) = self.audit.record(AuditEvent {
+                let audit_degraded = if let Err(e) = self.audit.record(AuditEvent {
                     ts_ms: AuditEvent::now_ms(),
                     req_id: req_id.clone(),
                     machine_id: inc.machine_id,
@@ -743,7 +743,10 @@ impl HostApp {
                     latency_us: started.elapsed().as_micros() as u64,
                 }) {
                     tracing::warn!(error = %e, "failed to enqueue allowed audit event");
-                }
+                    true
+                } else {
+                    false
+                };
 
                 let mut builder = Response::builder().status(status);
                 for (name, val) in &resp_headers {
@@ -768,6 +771,9 @@ impl HostApp {
                 builder = builder
                     .header("x-cordon-epoch", epoch.to_string())
                     .header("x-cordon-req-id", req_id);
+                if audit_degraded {
+                    builder = builder.header("x-cordon-audit-degraded", "true");
+                }
                 builder.body(Full::new(bytes)).unwrap()
             }
             Err(e) => {
@@ -890,6 +896,11 @@ impl HostApp {
                 .unwrap_or(100);
             let events = self.audit.recent(limit);
             return json_response(StatusCode::OK, &events, false);
+        }
+
+        if method == Method::GET && path == "/admin/audit/stats" {
+            let stats = self.audit.stats_snapshot();
+            return json_response(StatusCode::OK, &stats, false);
         }
 
         if method == Method::POST && path == "/admin/promote" {

@@ -58,9 +58,25 @@ impl AuditEvent {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditStatsSnapshot {
+    pub persisted_events: u64,
+    pub failed_flushes: u64,
+    pub queue_rejected_events: u64,
+    pub buffer_rejected_events: u64,
+    pub buffered_bytes: u64,
+    pub queued_events: u64,
+}
+
 enum CtrlMsg {
-    Flush(oneshot::Sender<Result<(), AuditError>>),
-    Shutdown(oneshot::Sender<Result<(), AuditError>>),
+    Flush {
+        target_seq: u64,
+        done: oneshot::Sender<Result<(), AuditError>>,
+    },
+    Shutdown {
+        target_seq: u64,
+        done: oneshot::Sender<Result<(), AuditError>>,
+    },
 }
 
 #[derive(Default)]
@@ -73,20 +89,23 @@ struct AuditStats {
     queued_events: AtomicU64,
 }
 
-/// Bounded, non-blocking async JSONL audit logger with explicit overflow rejection.
+/// Bounded, non-blocking async JSONL audit logger with explicit overflow rejection
+/// and strict sequence-ordered `flush(target_seq)` guarantees.
 ///
 /// # Overflow & Memory-Bound Policy
 /// - **Queue limit (`queue_capacity`)** and **retained write-buffer limit (`max_retained_buffer_bytes`)**
 ///   are enforced independently, and each serialized event is capped at `MAX_EVENT_BYTES` (64 KiB).
-/// - `record()` uses non-blocking `try_send()` so async worker threads never block; if the event queue
-///   is full, `record()` increments `queue_rejected_events` and returns `Err(AuditError::QueueFull)`.
-/// - `flush()` and `shutdown()` travel over a **separate control channel** so they cannot be starved
-///   or deadlocked even when the event queue is 100% saturated.
+/// - `record()` uses non-blocking `try_send()` under a tiny sequence lock so every accepted event
+///   enters `event_tx` in strict monotonic sequence order `1, 2, 3, ...`.
+/// - `flush()` captures `target_seq` and sends `CtrlMsg::Flush { target_seq }` on a **separate control
+///   channel**; the writer drains every event with `seq <= target_seq` and completes `write_all` +
+///   `flush` + `sync_data` before acknowledging `flush()`.
 /// - `recent()` is an in-memory diagnostic ring buffer only — it is NOT durable audit storage.
 #[derive(Clone)]
 pub struct AuditLogger {
-    event_tx: mpsc::Sender<String>,
+    event_tx: mpsc::Sender<(u64, String)>,
     ctrl_tx: mpsc::Sender<CtrlMsg>,
+    enqueue_seq: Arc<Mutex<u64>>,
     recent: Arc<Mutex<VecDeque<AuditEvent>>>,
     stats: Arc<AuditStats>,
 }
@@ -115,8 +134,9 @@ impl AuditLogger {
         writer_gate: Option<Arc<tokio::sync::Notify>>,
     ) -> Self {
         let cap = queue_capacity.max(1);
-        let (event_tx, mut event_rx) = mpsc::channel::<String>(cap);
+        let (event_tx, mut event_rx) = mpsc::channel::<(u64, String)>(cap);
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<CtrlMsg>(CONTROL_CHANNEL_CAPACITY);
+        let enqueue_seq = Arc::new(Mutex::new(0u64));
         let recent = Arc::new(Mutex::new(VecDeque::with_capacity(512)));
         let stats = Arc::new(AuditStats::default());
         let stats_bg = Arc::clone(&stats);
@@ -135,6 +155,7 @@ impl AuditLogger {
                 .ok();
             let mut buf = String::with_capacity(8192.min(max_retained_buffer_bytes));
             let mut pending_events: u64 = 0;
+            let mut last_drained_seq: u64 = 0;
             let mut interval = tokio::time::interval(Duration::from_millis(10));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -143,15 +164,17 @@ impl AuditLogger {
                     biased;
                     ctrl = ctrl_rx.recv() => {
                         match ctrl {
-                            Some(CtrlMsg::Flush(done)) => {
-                                drain_queued_events(
+                            Some(CtrlMsg::Flush { target_seq, done }) => {
+                                drain_until_seq(
                                     &mut event_rx,
-                                    cap,
+                                    target_seq,
+                                    &mut last_drained_seq,
                                     max_retained_buffer_bytes,
                                     &mut buf,
                                     &mut pending_events,
                                     &stats_bg,
-                                );
+                                )
+                                .await;
                                 let res = flush_buf(
                                     &path,
                                     &mut file,
@@ -163,10 +186,20 @@ impl AuditLogger {
                                 .map_err(|e| AuditError::Io(e.to_string()));
                                 let _ = done.send(res);
                             }
-                            Some(CtrlMsg::Shutdown(done)) => {
-                                drain_queued_events(
+                            Some(CtrlMsg::Shutdown { target_seq, done }) => {
+                                drain_until_seq(
                                     &mut event_rx,
-                                    cap,
+                                    target_seq,
+                                    &mut last_drained_seq,
+                                    max_retained_buffer_bytes,
+                                    &mut buf,
+                                    &mut pending_events,
+                                    &stats_bg,
+                                )
+                                .await;
+                                drain_remaining_nonblocking(
+                                    &mut event_rx,
+                                    &mut last_drained_seq,
                                     max_retained_buffer_bytes,
                                     &mut buf,
                                     &mut pending_events,
@@ -185,9 +218,9 @@ impl AuditLogger {
                                 break;
                             }
                             None => {
-                                drain_queued_events(
+                                drain_remaining_nonblocking(
                                     &mut event_rx,
-                                    cap,
+                                    &mut last_drained_seq,
                                     max_retained_buffer_bytes,
                                     &mut buf,
                                     &mut pending_events,
@@ -207,7 +240,8 @@ impl AuditLogger {
                     }
                     ev = event_rx.recv() => {
                         match ev {
-                            Some(line) => {
+                            Some((seq, line)) => {
+                                last_drained_seq = last_drained_seq.max(seq);
                                 stats_bg.queued_events.fetch_sub(1, Ordering::Relaxed);
                                 push_into_buffer(
                                     &line,
@@ -251,6 +285,7 @@ impl AuditLogger {
         Self {
             event_tx,
             ctrl_tx,
+            enqueue_seq,
             recent,
             stats,
         }
@@ -272,8 +307,12 @@ impl AuditLogger {
             });
         }
 
-        match self.event_tx.try_send(line) {
+        let mut seq_guard = self.enqueue_seq.lock().unwrap();
+        let next_seq = *seq_guard + 1;
+        match self.event_tx.try_send((next_seq, line)) {
             Ok(()) => {
+                *seq_guard = next_seq;
+                drop(seq_guard);
                 self.stats.queued_events.fetch_add(1, Ordering::Relaxed);
                 let mut q = self.recent.lock().unwrap();
                 if q.len() >= 500 {
@@ -283,12 +322,14 @@ impl AuditLogger {
                 Ok(())
             }
             Err(TrySendError::Full(_)) => {
+                drop(seq_guard);
                 self.stats
                     .queue_rejected_events
                     .fetch_add(1, Ordering::Relaxed);
                 Err(AuditError::QueueFull)
             }
             Err(TrySendError::Closed(_)) => {
+                drop(seq_guard);
                 self.stats
                     .queue_rejected_events
                     .fetch_add(1, Ordering::Relaxed);
@@ -297,12 +338,17 @@ impl AuditLogger {
         }
     }
 
-    /// Flush currently queued + buffered audit events to disk (`write_all` + `flush` + `sync_data`).
-    /// Uses a dedicated control channel so it cannot be starved when the event queue is full.
+    /// Flush all events accepted prior to this call (`seq <= target_seq`) to disk
+    /// (`write_all` + `flush` + `sync_data`). Uses a dedicated control channel so it cannot
+    /// starve when the event queue is full, and strictly orders persistence against `target_seq`.
     pub async fn flush(&self) -> Result<(), AuditError> {
+        let target_seq = *self.enqueue_seq.lock().unwrap();
         let (tx, rx) = oneshot::channel();
         self.ctrl_tx
-            .send(CtrlMsg::Flush(tx))
+            .send(CtrlMsg::Flush {
+                target_seq,
+                done: tx,
+            })
             .await
             .map_err(|_| AuditError::ChannelClosed)?;
         rx.await.map_err(|_| AuditError::ChannelClosed)?
@@ -310,12 +356,27 @@ impl AuditLogger {
 
     /// Gracefully shut down the logger, draining accepted events and surfacing any persistence failure.
     pub async fn shutdown(&self) -> Result<(), AuditError> {
+        let target_seq = *self.enqueue_seq.lock().unwrap();
         let (tx, rx) = oneshot::channel();
         self.ctrl_tx
-            .send(CtrlMsg::Shutdown(tx))
+            .send(CtrlMsg::Shutdown {
+                target_seq,
+                done: tx,
+            })
             .await
             .map_err(|_| AuditError::ChannelClosed)?;
         rx.await.map_err(|_| AuditError::ChannelClosed)?
+    }
+
+    pub fn stats_snapshot(&self) -> AuditStatsSnapshot {
+        AuditStatsSnapshot {
+            persisted_events: self.persisted_events(),
+            failed_flushes: self.failed_flushes(),
+            queue_rejected_events: self.queue_rejected_events(),
+            buffer_rejected_events: self.buffer_rejected_events(),
+            buffered_bytes: self.buffered_bytes(),
+            queued_events: self.queued_events(),
+        }
     }
 
     pub fn persisted_events(&self) -> u64 {
@@ -349,22 +410,47 @@ impl AuditLogger {
     }
 }
 
-fn drain_queued_events(
-    event_rx: &mut mpsc::Receiver<String>,
-    max_to_drain: usize,
+async fn drain_until_seq(
+    event_rx: &mut mpsc::Receiver<(u64, String)>,
+    target_seq: u64,
+    last_drained_seq: &mut u64,
     max_retained_buffer_bytes: usize,
     buf: &mut String,
     pending_events: &mut u64,
     stats: &AuditStats,
 ) {
-    for _ in 0..max_to_drain {
+    while *last_drained_seq < target_seq {
         match event_rx.try_recv() {
-            Ok(line) => {
+            Ok((seq, line)) => {
+                *last_drained_seq = (*last_drained_seq).max(seq);
                 stats.queued_events.fetch_sub(1, Ordering::Relaxed);
                 push_into_buffer(&line, max_retained_buffer_bytes, buf, pending_events, stats);
             }
-            Err(_) => break,
+            Err(mpsc::error::TryRecvError::Empty) => match event_rx.recv().await {
+                Some((seq, line)) => {
+                    *last_drained_seq = (*last_drained_seq).max(seq);
+                    stats.queued_events.fetch_sub(1, Ordering::Relaxed);
+                    push_into_buffer(&line, max_retained_buffer_bytes, buf, pending_events, stats);
+                }
+                None => break,
+            },
+            Err(mpsc::error::TryRecvError::Disconnected) => break,
         }
+    }
+}
+
+fn drain_remaining_nonblocking(
+    event_rx: &mut mpsc::Receiver<(u64, String)>,
+    last_drained_seq: &mut u64,
+    max_retained_buffer_bytes: usize,
+    buf: &mut String,
+    pending_events: &mut u64,
+    stats: &AuditStats,
+) {
+    while let Ok((seq, line)) = event_rx.try_recv() {
+        *last_drained_seq = (*last_drained_seq).max(seq);
+        stats.queued_events.fetch_sub(1, Ordering::Relaxed);
+        push_into_buffer(&line, max_retained_buffer_bytes, buf, pending_events, stats);
     }
 }
 
@@ -513,8 +599,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn audit_flush_ordering_under_concurrent_producers_and_saturation() {
+        let dir = std::env::temp_dir().join(format!("cordon-audit-ord-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+
+        // Tight queue capacity (8) hammered by 4 concurrent producers while flush() fires repeatedly.
+        let logger = AuditLogger::start_with_limits(path.clone(), 8, 2 * 1024 * 1024);
+        let accepted_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let mut handles = Vec::new();
+        for p in 0..4usize {
+            let l = logger.clone();
+            let acc = Arc::clone(&accepted_ids);
+            let path_c = path.clone();
+            handles.push(tokio::spawn(async move {
+                for i in 0..50usize {
+                    let id = format!("p{p}-{i}");
+                    if l.record(sample_event(&id)).is_ok() {
+                        acc.lock().unwrap().push(id);
+                    }
+                    if i % 10 == 0 {
+                        // Snapshot every ID accepted before flush(), then verify ALL of them are on disk!
+                        let snapshot: Vec<String> = acc.lock().unwrap().clone();
+                        l.flush()
+                            .await
+                            .expect("flush must succeed under concurrent load");
+                        let on_disk = std::fs::read_to_string(&path_c).unwrap_or_default();
+                        let persisted_set: std::collections::HashSet<String> = on_disk
+                            .lines()
+                            .filter_map(|line| serde_json::from_str::<AuditEvent>(line).ok())
+                            .map(|ev| ev.req_id)
+                            .collect();
+                        for expected in &snapshot {
+                            assert!(
+                                persisted_set.contains(expected),
+                                "flush() acknowledged before accepted event {expected} was persisted!"
+                            );
+                        }
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.await.unwrap();
+        }
+        logger.flush().await.unwrap();
+        let final_accepted = accepted_ids.lock().unwrap().len() as u64;
+        assert_eq!(logger.persisted_events(), final_accepted);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn audit_write_failure_retains_buffer_and_reports_error() {
-        // Point AuditLogger at an existing directory (cannot be opened as a file on any OS).
         let dir = std::env::temp_dir().join(format!("cordon-audit-fail-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -529,7 +668,6 @@ mod tests {
             "unflushed events must be retained in buffer after failed write"
         );
 
-        // Shutdown must also surface persistence failure rather than silently discarding.
         let shut = logger.shutdown().await;
         assert!(matches!(shut, Err(AuditError::Io(_))));
 
@@ -541,7 +679,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cordon-audit-buf-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Point at directory (unwritable) with tiny retained buffer (300 bytes: fits 1 event, rejects 2nd).
         let logger = AuditLogger::start_with_limits(dir.clone(), 16, 300);
         assert!(logger.record(sample_event("b1")).is_ok());
         assert!(logger.record(sample_event("b2")).is_ok());
@@ -571,7 +708,6 @@ mod tests {
             .expect("shutdown drain must succeed");
         assert_eq!(logger.persisted_events(), 2);
 
-        // Recording after shutdown must return ChannelClosed.
         assert_eq!(
             logger.record(sample_event("s3")),
             Err(AuditError::ChannelClosed)
