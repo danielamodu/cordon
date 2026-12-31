@@ -510,7 +510,9 @@ impl AuditLogger {
             },
             Err(_) => Err(AuditError::ChannelClosed),
         };
-        let _ = self.shutdown_done_tx.send(Some(res.clone()));
+        // Use `send_replace` (not `send`) so the final shutdown result is ALWAYS stored
+        // even when zero other `shutdown()` callers are currently subscribed!
+        let _ = self.shutdown_done_tx.send_replace(Some(res.clone()));
         res
     }
 
@@ -767,6 +769,50 @@ mod tests {
 
         let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(content.lines().count(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn audit_repeated_sequential_shutdown_returns_same_ok_without_hanging() {
+        let dir =
+            std::env::temp_dir().join(format!("cordon-audit-rshut-ok-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+
+        let logger = AuditLogger::start_with_limits(path.clone(), 16, 64 * 1024);
+        assert!(logger.record(sample_event("rs1")).is_ok());
+
+        // First shutdown completes with no other subscribers active.
+        assert_eq!(logger.shutdown().await, Ok(()));
+        // Second sequential shutdown MUST return the stored Ok(()) immediately without hanging!
+        let second = tokio::time::timeout(Duration::from_secs(1), logger.shutdown())
+            .await
+            .expect("second sequential shutdown hung!");
+        assert_eq!(second, Ok(()));
+        assert_eq!(logger.persisted_events(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn audit_repeated_sequential_shutdown_returns_same_error_without_hanging() {
+        let dir =
+            std::env::temp_dir().join(format!("cordon-audit-rshut-err-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Point at directory so persistence fails deterministically.
+        let logger = AuditLogger::start_with_limits(dir.clone(), 16, 64 * 1024);
+        assert!(logger.record(sample_event("re1")).is_ok());
+
+        let first = logger.shutdown().await;
+        assert!(matches!(first, Err(AuditError::Io(_))));
+
+        // Second sequential shutdown MUST return the exact same Io error without hanging!
+        let second = tokio::time::timeout(Duration::from_secs(1), logger.shutdown())
+            .await
+            .expect("second sequential shutdown hung on error path!");
+        assert_eq!(second, first);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
