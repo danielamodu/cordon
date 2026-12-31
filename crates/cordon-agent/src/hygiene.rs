@@ -1,8 +1,13 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+
+pub const SIGSTOP_NUM: i32 = 19;
+pub const SIGCONT_NUM: i32 = 18;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -91,39 +96,348 @@ pub struct HygieneReport {
     pub freeze_mode: String,
 }
 
+/// Injectable cgroup v2 + signal backend so the exact freeze/thaw/cleanup decision logic
+/// is exercised both on real Linux kernels and in deterministic unit tests.
+pub trait FreezeBackend {
+    fn discover_pids(&self) -> Vec<i32>;
+    fn ensure_cgroup(&self) -> bool;
+    fn write_cgroup_proc(&self, pid: i32) -> std::io::Result<()>;
+    fn read_cgroup_procs(&self) -> std::io::Result<HashSet<i32>>;
+    fn write_cgroup_freeze(&self, freeze: bool) -> std::io::Result<()>;
+    /// Reads `cgroup.events` and returns `Ok(true)` for `frozen 1`, `Ok(false)` for `frozen 0`.
+    fn read_cgroup_frozen(&self) -> std::io::Result<bool>;
+    fn send_signal(&self, pid: i32, sig: i32) -> std::io::Result<()>;
+    fn is_pid_stopped(&self, pid: i32) -> std::io::Result<bool>;
+}
+
+/// Platform-independent helper: verify every discovered PID appears in `cgroup.procs` (rejects partial migration).
+pub fn verify_cgroup_membership_set(
+    discovered: &[i32],
+    members: &HashSet<i32>,
+) -> Result<(), Vec<i32>> {
+    let missing: Vec<i32> = discovered
+        .iter()
+        .copied()
+        .filter(|pid| !members.contains(pid))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
+}
+
+/// Write `0` to `cgroup.freeze` and verify `cgroup.events` reports `frozen 0`.
+/// Never ignores write errors or returns `Ok(())` without observing `frozen 0`.
+pub fn unfreeze_cgroup_verified<B: FreezeBackend>(
+    backend: &B,
+    poll_iters: usize,
+    poll_sleep: Duration,
+) -> Result<(), String> {
+    backend
+        .write_cgroup_freeze(false)
+        .map_err(|e| format!("failed writing 0 to cgroup.freeze: {e}"))?;
+
+    let mut last_read_err: Option<String> = None;
+    for _ in 0..poll_iters.max(1) {
+        match backend.read_cgroup_frozen() {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(e) => last_read_err = Some(e.to_string()),
+        }
+        if !poll_sleep.is_zero() {
+            std::thread::sleep(poll_sleep);
+        }
+    }
+    match last_read_err {
+        Some(err) => Err(format!(
+            "cgroup.events did not report frozen 0 after unfreeze (last read error: {err})"
+        )),
+        None => Err("cgroup.events remained frozen 1 after writing 0 to cgroup.freeze".to_owned()),
+    }
+}
+
+/// Freeze workloads with fail-closed cgroup v2 verification, failure-safe unfreeze cleanup
+/// before any SIGSTOP fallback, and verified SIGSTOP fallback.
+pub fn freeze_with_backend<B: FreezeBackend>(
+    backend: &B,
+    poll_iters: usize,
+    poll_sleep: Duration,
+) -> Result<String, String> {
+    let mut cgroup_failure_diag: Option<String> = None;
+
+    if backend.ensure_cgroup() {
+        let initial_pids = backend.discover_pids();
+        let mut migration_err: Option<String> = None;
+        for pid in &initial_pids {
+            if let Err(e) = backend.write_cgroup_proc(*pid) {
+                if !is_missing_process_err(&e) {
+                    migration_err =
+                        Some(format!("migrating pid {pid} to cgroup.procs failed: {e}"));
+                    break;
+                }
+            }
+        }
+
+        if let Some(merr) = migration_err {
+            cgroup_failure_diag = Some(merr);
+        } else {
+            match backend.write_cgroup_freeze(true) {
+                Ok(()) => {
+                    let mut last_reason =
+                        "cgroup.events did not reach frozen 1 with full membership".to_owned();
+                    for _ in 0..poll_iters.max(1) {
+                        let current = backend.discover_pids();
+                        let mut mid_err: Option<String> = None;
+                        for pid in &current {
+                            if let Err(e) = backend.write_cgroup_proc(*pid) {
+                                if !is_missing_process_err(&e) {
+                                    mid_err = Some(format!(
+                                        "mid-freeze migration failed for pid {pid}: {e}"
+                                    ));
+                                }
+                            }
+                        }
+                        match backend.read_cgroup_frozen() {
+                            Ok(true) => match backend.read_cgroup_procs() {
+                                Ok(members) => {
+                                    match verify_cgroup_membership_set(&current, &members) {
+                                        Ok(()) => return Ok("cgroup2".to_owned()),
+                                        Err(missing) => {
+                                            last_reason = format!(
+                                                "cgroup frozen 1 but missing PIDs from cgroup.procs: {missing:?}{}",
+                                                mid_err
+                                                    .as_deref()
+                                                    .map(|m| format!(" ({m})"))
+                                                    .unwrap_or_default()
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    last_reason = format!("reading cgroup.procs failed: {e}");
+                                }
+                            },
+                            Ok(false) => {
+                                last_reason =
+                                    "cgroup.events remained frozen 0 after freeze request"
+                                        .to_owned();
+                            }
+                            Err(e) => {
+                                last_reason = format!("reading cgroup.events failed: {e}");
+                            }
+                        }
+                        if !poll_sleep.is_zero() {
+                            std::thread::sleep(poll_sleep);
+                        }
+                    }
+
+                    // Cgroup freeze failed verification: MUST verify `frozen 0` cleanup BEFORE
+                    // entering SIGSTOP fallback, preserving BOTH original & cleanup diagnostics!
+                    if let Err(cleanup_err) =
+                        unfreeze_cgroup_verified(backend, poll_iters, poll_sleep)
+                    {
+                        return Err(format!(
+                            "cgroup2 freeze failed ({last_reason}); cgroup cleanup also failed ({cleanup_err}); aborting without SIGSTOP fallback"
+                        ));
+                    }
+                    cgroup_failure_diag = Some(last_reason);
+                }
+                Err(e) => {
+                    cgroup_failure_diag = Some(format!("writing 1 to cgroup.freeze failed: {e}"));
+                }
+            }
+        }
+    }
+
+    // Convergent multi-pass SIGSTOP fallback with explicit stopped-state verification.
+    let mut stopped = HashSet::new();
+    for _ in 0..3 {
+        let current = backend.discover_pids();
+        let mut new_found = false;
+        for pid in current {
+            if stopped.insert(pid) {
+                new_found = true;
+            }
+            if let Err(e) = backend.send_signal(pid, SIGSTOP_NUM) {
+                if !is_missing_process_err(&e) {
+                    return Err(format!(
+                        "SIGSTOP fallback failed for pid {pid}: {e}{}",
+                        format_diag(&cgroup_failure_diag)
+                    ));
+                }
+            }
+        }
+        if !new_found {
+            break;
+        }
+    }
+
+    for _ in 0..poll_iters.max(1) {
+        let remaining = backend.discover_pids();
+        let mut all_stopped = true;
+        for pid in remaining {
+            match backend.is_pid_stopped(pid) {
+                Ok(true) => {}
+                Ok(false) => {
+                    all_stopped = false;
+                    break;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "cannot verify stopped state for pid {pid}: {e}{}",
+                        format_diag(&cgroup_failure_diag)
+                    ));
+                }
+            }
+        }
+        if all_stopped {
+            return Ok("sigstop".to_owned());
+        }
+        if !poll_sleep.is_zero() {
+            std::thread::sleep(poll_sleep);
+        }
+    }
+
+    Err(format!(
+        "SIGSTOP fallback timed out waiting for stopped state{}",
+        format_diag(&cgroup_failure_diag)
+    ))
+}
+
+/// Thaw workloads across both cgroup v2 (`frozen 0` verified) and `SIGCONT`.
+/// Always attempts `SIGCONT` even if cgroup unfreeze fails, and NEVER treats successful `SIGCONT`
+/// as proof that cgroup thaw succeeded.
+pub fn thaw_with_backend<B: FreezeBackend>(
+    backend: &B,
+    poll_iters: usize,
+    poll_sleep: Duration,
+) -> Result<(), String> {
+    let cgroup_res = if backend.ensure_cgroup() {
+        unfreeze_cgroup_verified(backend, poll_iters, poll_sleep)
+    } else {
+        Ok(())
+    };
+
+    let mut sig_errs = Vec::new();
+    for pid in backend.discover_pids() {
+        if let Err(e) = backend.send_signal(pid, SIGCONT_NUM) {
+            if !is_missing_process_err(&e) {
+                sig_errs.push(format!("pid {pid}: {e}"));
+            }
+        }
+    }
+
+    match (cgroup_res, sig_errs.is_empty()) {
+        (Ok(()), true) => Ok(()),
+        (Err(cg_err), true) => Err(format!("cgroup thaw failed: {cg_err}")),
+        (Ok(()), false) => Err(format!("SIGCONT failed for: {}", sig_errs.join(", "))),
+        (Err(cg_err), false) => Err(format!(
+            "cgroup thaw failed ({cg_err}); SIGCONT also failed ({})",
+            sig_errs.join(", ")
+        )),
+    }
+}
+
+fn is_missing_process_err(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        return true;
+    }
+    false
+}
+
+fn format_diag(diag: &Option<String>) -> String {
+    match diag {
+        Some(d) => format!(" (prior cgroup2 failure: {d})"),
+        None => String::new(),
+    }
+}
+
 /// Platform-specific workload freezer + socket destroyer + signaler.
 #[cfg(target_os = "linux")]
 pub mod linux_ops {
     use std::collections::HashSet;
     use std::fs;
     use std::path::Path;
+    use std::time::Duration;
+
+    use super::{freeze_with_backend, thaw_with_backend, FreezeBackend};
 
     const CGROUP_ROOT: &str = "/sys/fs/cgroup";
     const CGROUP_WORKLOAD: &str = "/sys/fs/cgroup/cordon-workload";
 
-    /// Verify that every discovered workload PID is present in `cgroup.procs` (rejects partial migration).
-    pub fn verify_cgroup_membership(
-        discovered: &[i32],
-        members: &HashSet<i32>,
-    ) -> Result<(), Vec<i32>> {
-        let missing: Vec<i32> = discovered
-            .iter()
-            .copied()
-            .filter(|pid| !members.contains(pid))
-            .collect();
-        if missing.is_empty() {
-            Ok(())
-        } else {
-            Err(missing)
-        }
-    }
+    struct LinuxFreezeBackend;
 
-    fn read_cgroup_procs(procs_file: &str) -> Result<HashSet<i32>, std::io::Error> {
-        let content = fs::read_to_string(procs_file)?;
-        Ok(content
-            .lines()
-            .filter_map(|l| l.trim().parse::<i32>().ok())
-            .collect())
+    impl FreezeBackend for LinuxFreezeBackend {
+        fn discover_pids(&self) -> Vec<i32> {
+            discover_workload_pids()
+        }
+
+        fn ensure_cgroup(&self) -> bool {
+            ensure_cgroup2_workload().is_some()
+        }
+
+        fn write_cgroup_proc(&self, pid: i32) -> std::io::Result<()> {
+            fs::write(
+                format!("{CGROUP_WORKLOAD}/cgroup.procs"),
+                format!("{pid}\n"),
+            )
+        }
+
+        fn read_cgroup_procs(&self) -> std::io::Result<HashSet<i32>> {
+            let content = fs::read_to_string(format!("{CGROUP_WORKLOAD}/cgroup.procs"))?;
+            Ok(content
+                .lines()
+                .filter_map(|l| l.trim().parse::<i32>().ok())
+                .collect())
+        }
+
+        fn write_cgroup_freeze(&self, freeze: bool) -> std::io::Result<()> {
+            let val = if freeze { b"1\n" } else { b"0\n" };
+            fs::write(format!("{CGROUP_WORKLOAD}/cgroup.freeze"), val)
+        }
+
+        fn read_cgroup_frozen(&self) -> std::io::Result<bool> {
+            let ev = fs::read_to_string(format!("{CGROUP_WORKLOAD}/cgroup.events"))?;
+            for line in ev.lines() {
+                let trimmed = line.trim();
+                if trimmed == "frozen 1" {
+                    return Ok(true);
+                }
+                if trimmed == "frozen 0" {
+                    return Ok(false);
+                }
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "frozen state missing from cgroup.events",
+            ))
+        }
+
+        fn send_signal(&self, pid: i32, sig: i32) -> std::io::Result<()> {
+            let rc = unsafe { libc::kill(pid, sig) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+
+        fn is_pid_stopped(&self, pid: i32) -> std::io::Result<bool> {
+            match fs::read_to_string(format!("/proc/{pid}/status")) {
+                Ok(status) => Ok(status
+                    .lines()
+                    .find(|l| l.starts_with("State:"))
+                    .map(|l| l.contains("\tT") || l.contains("\tt") || l.contains("stopped"))
+                    .unwrap_or(false)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                Err(e) => Err(e),
+            }
+        }
     }
 
     /// Enumerate user workload PIDs while strictly excluding PID 1 (`virtax-init`),
@@ -148,11 +462,9 @@ pub mod linux_ops {
             let Ok(cmdline) = fs::read(&cmdline_path) else {
                 continue;
             };
-            // Kernel threads (including virtax-reseed) have empty /proc/<pid>/cmdline.
             if cmdline.is_empty() {
                 continue;
             }
-            // Use kernel-resolved /proc/<pid>/exe rather than spoofable cmdline strings.
             if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) {
                 if my_exe.as_ref() == Some(&exe) {
                     continue;
@@ -189,105 +501,12 @@ pub mod linux_ops {
         }
     }
 
-    fn is_pid_stopped(pid: i32) -> Result<bool, std::io::Error> {
-        match fs::read_to_string(format!("/proc/{pid}/status")) {
-            Ok(status) => Ok(status
-                .lines()
-                .find(|l| l.starts_with("State:"))
-                .map(|l| l.contains("\tT") || l.contains("\tt") || l.contains("stopped"))
-                .unwrap_or(false)),
-            // Only NotFound proves the process exited; PermissionDenied/other errors fail closed!
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            Err(e) => Err(e),
-        }
-    }
-
     pub fn freeze_workloads() -> Result<String, String> {
-        let pids = discover_workload_pids();
-        if let Some(freeze_file) = ensure_cgroup2_workload() {
-            let procs_file = format!("{CGROUP_WORKLOAD}/cgroup.procs");
-            let events_file = format!("{CGROUP_WORKLOAD}/cgroup.events");
-            let mut migration_ok = true;
-            for pid in &pids {
-                if let Err(e) = fs::write(&procs_file, format!("{pid}\n")) {
-                    if e.kind() != std::io::ErrorKind::NotFound && e.raw_os_error() != Some(libc::ESRCH) {
-                        migration_ok = false;
-                    }
-                }
-            }
-            if migration_ok && fs::write(&freeze_file, b"1\n").is_ok() {
-                // Verify BOTH `frozen 1` in cgroup.events AND complete cgroup.procs membership!
-                for _ in 0..50 {
-                    let current = discover_workload_pids();
-                    for pid in &current {
-                        let _ = fs::write(&procs_file, format!("{pid}\n"));
-                    }
-                    let is_frozen = fs::read_to_string(&events_file)
-                        .map(|ev| ev.lines().any(|l| l.trim() == "frozen 1"))
-                        .unwrap_or(false);
-                    if is_frozen {
-                        if let Ok(members) = read_cgroup_procs(&procs_file) {
-                            if verify_cgroup_membership(&current, &members).is_ok() {
-                                return Ok("cgroup2".to_owned());
-                            }
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                // Clean up cgroup.freeze before falling back to SIGSTOP so processes are never
-                // left permanently frozen in cgroup2 when thaw_workloads("sigstop") runs!
-                let _ = fs::write(&freeze_file, b"0\n");
-            }
-        }
-        // Convergent multi-pass SIGSTOP fallback with explicit /proc/<pid>/status verification.
-        let mut stopped = HashSet::new();
-        for _ in 0..3 {
-            let current = discover_workload_pids();
-            let mut new_found = false;
-            for pid in current {
-                if stopped.insert(pid) {
-                    new_found = true;
-                }
-                unsafe {
-                    libc::kill(pid, libc::SIGSTOP);
-                }
-            }
-            if !new_found {
-                break;
-            }
-        }
-        for _ in 0..25 {
-            let remaining = discover_workload_pids();
-            let mut all_stopped = true;
-            for pid in remaining {
-                match is_pid_stopped(pid) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        all_stopped = false;
-                        break;
-                    }
-                    Err(e) => {
-                        return Err(format!("cannot verify stopped state for pid {pid}: {e}"));
-                    }
-                }
-            }
-            if all_stopped {
-                return Ok("sigstop".to_owned());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        Err("failed to verify workload freeze via cgroup2 or SIGSTOP".to_owned())
+        freeze_with_backend(&LinuxFreezeBackend, 50, Duration::from_millis(2))
     }
 
-    pub fn thaw_workloads(_mode: &str) {
-        // Always attempt cgroup2 unfreeze defensively in addition to SIGCONT.
-        let freeze_file = format!("{CGROUP_WORKLOAD}/cgroup.freeze");
-        let _ = fs::write(&freeze_file, b"0\n");
-        for pid in discover_workload_pids() {
-            unsafe {
-                libc::kill(pid, libc::SIGCONT);
-            }
-        }
+    pub fn thaw_workloads(_mode: &str) -> Result<(), String> {
+        thaw_with_backend(&LinuxFreezeBackend, 50, Duration::from_millis(2))
     }
 
     pub fn signal_workloads(sig: i32) -> Vec<i32> {
@@ -301,11 +520,9 @@ pub mod linux_ops {
         delivered
     }
 
-    /// Destroy stale pre-fork TCP sockets (ESTABLISHED / SYN_SENT) via Linux Netlink `SOCK_DESTROY`.
-    /// Pure Rust syscall implementation — zero external `ss` or `conntrack` binary dependency.
+    /// Destroy stale pre-fork TCP sockets (ESTABLISHED / SYN_SENT) via Linux Netlink `SOCK_DESTROY`
+    /// for both IPv4 (`/proc/net/tcp`) and IPv6 (`/proc/net/tcp6`).
     pub fn destroy_stale_tcp_sockets() -> u64 {
-        // Parse /proc/net/tcp for ESTABLISHED (01) and SYN_SENT (02) IPv4 sockets that are not
-        // loopback (127.0.0.1 = 0x0100007F) and issue SOCK_DESTROY via NETLINK_SOCK_DIAG.
         let Ok(content) = fs::read_to_string("/proc/net/tcp") else {
             return 0;
         };
@@ -319,8 +536,12 @@ pub mod linux_ops {
             if st != "01" && st != "02" {
                 continue;
             }
-            let Some((lip_hex, lport_hex)) = parts[1].split_once(':') else { continue };
-            let Some((rip_hex, rport_hex)) = parts[2].split_once(':') else { continue };
+            let Some((lip_hex, lport_hex)) = parts[1].split_once(':') else {
+                continue;
+            };
+            let Some((rip_hex, rport_hex)) = parts[2].split_once(':') else {
+                continue;
+            };
             let (Ok(lip), Ok(lport), Ok(rip), Ok(rport)) = (
                 u32::from_str_radix(lip_hex, 16),
                 u16::from_str_radix(lport_hex, 16),
@@ -329,15 +550,10 @@ pub mod linux_ops {
             ) else {
                 continue;
             };
-            // Skip loopback (127.x.x.x in little-endian host byte order has low byte 0x7f).
             if (lip & 0xff) == 0x7f && (rip & 0xff) == 0x7f {
                 continue;
             }
             targets.push((lip, lport, rip, rport));
-        }
-
-        if targets.is_empty() {
-            return 0;
         }
 
         const NETLINK_SOCK_DIAG: libc::c_int = 4;
@@ -352,7 +568,6 @@ pub mod linux_ops {
 
         let mut destroyed = 0u64;
         for (seq, (lip, lport, rip, rport)) in targets.into_iter().enumerate() {
-            // nlmsghdr (16 bytes) + inet_diag_req_v2 (56 bytes) = 72 bytes
             let mut buf = [0u8; 72];
             buf[0..4].copy_from_slice(&72u32.to_ne_bytes());
             buf[4..6].copy_from_slice(&SOCK_DESTROY.to_ne_bytes());
@@ -385,7 +600,6 @@ pub mod linux_ops {
             }
         }
 
-        // Also inspect IPv6 ESTABLISHED / SYN_SENT sockets in /proc/net/tcp6 (skipping ::1 loopback).
         if let Ok(content6) = fs::read_to_string("/proc/net/tcp6") {
             let v6_targets = super::parse_proc_net_tcp6(&content6);
             for (seq, (lip6, lport, rip6, rport)) in v6_targets.into_iter().enumerate() {
@@ -404,7 +618,8 @@ pub mod linux_ops {
                 buf[64..68].copy_from_slice(&u32::MAX.to_ne_bytes());
                 buf[68..72].copy_from_slice(&u32::MAX.to_ne_bytes());
 
-                let sent = unsafe { libc::send(fd, buf.as_ptr() as *const libc::c_void, buf.len(), 0) };
+                let sent =
+                    unsafe { libc::send(fd, buf.as_ptr() as *const libc::c_void, buf.len(), 0) };
                 if sent == buf.len() as isize {
                     let mut ack = [0u8; 128];
                     let n = unsafe {
@@ -433,29 +648,14 @@ pub mod linux_ops {
     pub fn freeze_workloads() -> Result<String, String> {
         Ok("noop-non-linux".to_owned())
     }
-    pub fn thaw_workloads(_mode: &str) {}
+    pub fn thaw_workloads(_mode: &str) -> Result<(), String> {
+        Ok(())
+    }
     pub fn signal_workloads(_sig: i32) -> Vec<i32> {
         vec![]
     }
     pub fn destroy_stale_tcp_sockets() -> u64 {
         0
-    }
-}
-
-/// Platform-independent helper: verify every discovered PID appears in `cgroup.procs` (rejects partial migration).
-pub fn verify_cgroup_membership_set(
-    discovered: &[i32],
-    members: &std::collections::HashSet<i32>,
-) -> Result<(), Vec<i32>> {
-    let missing: Vec<i32> = discovered
-        .iter()
-        .copied()
-        .filter(|pid| !members.contains(pid))
-        .collect();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(missing)
     }
 }
 
@@ -471,8 +671,12 @@ pub fn parse_proc_net_tcp6(content: &str) -> Vec<([u8; 16], u16, [u8; 16], u16)>
         if parts[3] != "01" && parts[3] != "02" {
             continue;
         }
-        let Some((lip_hex, lport_hex)) = parts[1].split_once(':') else { continue };
-        let Some((rip_hex, rport_hex)) = parts[2].split_once(':') else { continue };
+        let Some((lip_hex, lport_hex)) = parts[1].split_once(':') else {
+            continue;
+        };
+        let Some((rip_hex, rport_hex)) = parts[2].split_once(':') else {
+            continue;
+        };
         if lip_hex.len() != 32 || rip_hex.len() != 32 {
             continue;
         }
@@ -505,7 +709,211 @@ fn parse_proc_ipv6(hex32: &str) -> Option<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct MockFreezeState {
+        pids: Vec<i32>,
+        cgroup_available: bool,
+        cgroup_procs: HashSet<i32>,
+        cgroup_frozen: bool,
+        never_reach_frozen_1: bool,
+        stuck_frozen_1: bool,
+        fail_unfreeze_write: bool,
+        signals_sent: Vec<(i32, i32)>,
+        stopped_pids: HashSet<i32>,
+    }
+
+    struct MockFreezeBackend {
+        st: RefCell<MockFreezeState>,
+    }
+
+    impl MockFreezeBackend {
+        fn new(pids: Vec<i32>) -> Self {
+            Self {
+                st: RefCell::new(MockFreezeState {
+                    pids,
+                    cgroup_available: true,
+                    ..Default::default()
+                }),
+            }
+        }
+    }
+
+    impl FreezeBackend for MockFreezeBackend {
+        fn discover_pids(&self) -> Vec<i32> {
+            self.st.borrow().pids.clone()
+        }
+
+        fn ensure_cgroup(&self) -> bool {
+            self.st.borrow().cgroup_available
+        }
+
+        fn write_cgroup_proc(&self, pid: i32) -> std::io::Result<()> {
+            self.st.borrow_mut().cgroup_procs.insert(pid);
+            Ok(())
+        }
+
+        fn read_cgroup_procs(&self) -> std::io::Result<HashSet<i32>> {
+            Ok(self.st.borrow().cgroup_procs.clone())
+        }
+
+        fn write_cgroup_freeze(&self, freeze: bool) -> std::io::Result<()> {
+            let mut st = self.st.borrow_mut();
+            if !freeze && st.fail_unfreeze_write {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "EACCES writing 0 to cgroup.freeze",
+                ));
+            }
+            if freeze {
+                if !st.never_reach_frozen_1 {
+                    st.cgroup_frozen = true;
+                }
+            } else if !st.stuck_frozen_1 {
+                st.cgroup_frozen = false;
+            }
+            Ok(())
+        }
+
+        fn read_cgroup_frozen(&self) -> std::io::Result<bool> {
+            Ok(self.st.borrow().cgroup_frozen)
+        }
+
+        fn send_signal(&self, pid: i32, sig: i32) -> std::io::Result<()> {
+            let mut st = self.st.borrow_mut();
+            st.signals_sent.push((pid, sig));
+            if sig == SIGSTOP_NUM {
+                st.stopped_pids.insert(pid);
+            } else if sig == SIGCONT_NUM {
+                st.stopped_pids.remove(&pid);
+            }
+            Ok(())
+        }
+
+        fn is_pid_stopped(&self, pid: i32) -> std::io::Result<bool> {
+            Ok(self.st.borrow().stopped_pids.contains(&pid))
+        }
+    }
+
+    #[test]
+    fn freeze_and_thaw_cgroup2_success() {
+        let backend = MockFreezeBackend::new(vec![101, 102]);
+        let mode = freeze_with_backend(&backend, 5, Duration::ZERO).unwrap();
+        assert_eq!(mode, "cgroup2");
+        assert!(backend.st.borrow().cgroup_frozen);
+
+        thaw_with_backend(&backend, 5, Duration::ZERO).unwrap();
+        assert!(!backend.st.borrow().cgroup_frozen);
+        assert_eq!(
+            backend.st.borrow().signals_sent,
+            vec![(101, SIGCONT_NUM), (102, SIGCONT_NUM)]
+        );
+    }
+
+    #[test]
+    fn freeze_cgroup2_timeout_cleans_up_and_falls_back_to_sigstop() {
+        let backend = MockFreezeBackend::new(vec![201]);
+        backend.st.borrow_mut().never_reach_frozen_1 = true;
+
+        let mode = freeze_with_backend(&backend, 3, Duration::ZERO).unwrap();
+        assert_eq!(mode, "sigstop");
+        assert!(!backend.st.borrow().cgroup_frozen);
+        assert!(backend.st.borrow().stopped_pids.contains(&201));
+    }
+
+    #[test]
+    fn freeze_cgroup2_unfreeze_write_error_aborts_without_sigstop() {
+        let backend = MockFreezeBackend::new(vec![301]);
+        {
+            let mut st = backend.st.borrow_mut();
+            st.never_reach_frozen_1 = true;
+            st.fail_unfreeze_write = true;
+        }
+
+        let err = freeze_with_backend(&backend, 3, Duration::ZERO).unwrap_err();
+        assert!(err.contains("cgroup2 freeze failed"));
+        assert!(err.contains("EACCES writing 0 to cgroup.freeze"));
+        assert!(
+            backend.st.borrow().signals_sent.is_empty(),
+            "SIGSTOP fallback must NOT run when cgroup unfreeze fails"
+        );
+    }
+
+    #[test]
+    fn freeze_cgroup2_stuck_frozen_1_aborts_without_sigstop() {
+        let backend = MockFreezeBackend::new(vec![401, 402]);
+        {
+            let mut st = backend.st.borrow_mut();
+            // Simulate partial membership (402 missing) while cgroup stays stuck frozen 1.
+            st.stuck_frozen_1 = true;
+            st.cgroup_frozen = true;
+            // Remove 402 from cgroup_procs by failing verification via a custom wrapper below:
+        }
+        // Directly exercise stuck frozen 1 during unfreeze after timeout:
+        struct PartialStuckBackend(MockFreezeBackend);
+        impl FreezeBackend for PartialStuckBackend {
+            fn discover_pids(&self) -> Vec<i32> {
+                self.0.discover_pids()
+            }
+            fn ensure_cgroup(&self) -> bool {
+                true
+            }
+            fn write_cgroup_proc(&self, pid: i32) -> std::io::Result<()> {
+                if pid == 401 {
+                    self.0.write_cgroup_proc(pid)
+                } else {
+                    Ok(()) // Simulate pid 402 silently missing from cgroup.procs
+                }
+            }
+            fn read_cgroup_procs(&self) -> std::io::Result<HashSet<i32>> {
+                self.0.read_cgroup_procs()
+            }
+            fn write_cgroup_freeze(&self, freeze: bool) -> std::io::Result<()> {
+                self.0.write_cgroup_freeze(freeze)
+            }
+            fn read_cgroup_frozen(&self) -> std::io::Result<bool> {
+                self.0.read_cgroup_frozen()
+            }
+            fn send_signal(&self, pid: i32, sig: i32) -> std::io::Result<()> {
+                self.0.send_signal(pid, sig)
+            }
+            fn is_pid_stopped(&self, pid: i32) -> std::io::Result<bool> {
+                self.0.is_pid_stopped(pid)
+            }
+        }
+        let wrapped = PartialStuckBackend(backend);
+        let err = freeze_with_backend(&wrapped, 3, Duration::ZERO).unwrap_err();
+        assert!(err.contains("missing PIDs"));
+        assert!(err.contains("remained frozen 1"));
+        assert!(
+            wrapped.0.st.borrow().signals_sent.is_empty(),
+            "SIGSTOP fallback must NOT run while cgroup remains frozen 1"
+        );
+    }
+
+    #[test]
+    fn thaw_propagates_cgroup_failure_and_still_attempts_sigcont() {
+        let backend = MockFreezeBackend::new(vec![501, 502]);
+        {
+            let mut st = backend.st.borrow_mut();
+            st.cgroup_frozen = true;
+            st.stuck_frozen_1 = true;
+            st.stopped_pids.insert(501);
+            st.stopped_pids.insert(502);
+        }
+
+        let err = thaw_with_backend(&backend, 3, Duration::ZERO).unwrap_err();
+        assert!(err.contains("cgroup thaw failed"));
+        assert!(err.contains("remained frozen 1"));
+        // SIGCONT MUST still be attempted even though cgroup unfreeze failed,
+        // and successful SIGCONT MUST NOT mask the failed cgroup thaw!
+        assert_eq!(
+            backend.st.borrow().signals_sent,
+            vec![(501, SIGCONT_NUM), (502, SIGCONT_NUM)]
+        );
+        assert!(backend.st.borrow().stopped_pids.is_empty());
+    }
 
     #[test]
     fn partial_cgroup_migration_is_rejected() {
@@ -520,8 +928,6 @@ mod tests {
 
     #[test]
     fn process_appearing_during_freeze_must_be_swept_before_success() {
-        // Simulate pass 1 migrating [101, 102], then PID 103 forks mid-freeze before verification:
-        // pass 2 MUST reject until PID 103 is also migrated into cgroup.procs (pass 3).
         let mut cgroup_members: HashSet<i32> = [101, 102].into_iter().collect();
         let discovered_after_fork = vec![101, 102, 103];
         assert_eq!(

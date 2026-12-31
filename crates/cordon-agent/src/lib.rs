@@ -125,7 +125,11 @@ impl Guest for CordonGuestService {
                             }
                         }
                     }
-                    (st.machine_id.clone(), st.config.clone(), st.test_peer_ip.clone())
+                    (
+                        st.machine_id.clone(),
+                        st.config.clone(),
+                        st.test_peer_ip.clone(),
+                    )
                 };
 
                 // D3 & D10: Identity-verified parent-only watchdog.
@@ -163,15 +167,24 @@ impl Guest for CordonGuestService {
                                         if who.machine_id == pre_capture_id {
                                             // Confirmed we are the parent resuming after capture -> thaw!
                                             let mode = {
-                                                let mut st = state_arc.lock().unwrap();
+                                                let st = state_arc.lock().unwrap();
                                                 if cancel.is_cancelled() {
                                                     return;
                                                 }
-                                                st.frozen = false;
                                                 st.freeze_mode.clone()
                                             };
-                                            linux_ops::thaw_workloads(&mode);
-                                            info!(machine = %pre_capture_id, "parent verified via whoami; workload thawed");
+                                            match linux_ops::thaw_workloads(&mode) {
+                                                Ok(()) => {
+                                                    let mut st = state_arc.lock().unwrap();
+                                                    if !cancel.is_cancelled() {
+                                                        st.frozen = false;
+                                                    }
+                                                    info!(machine = %pre_capture_id, "parent verified via whoami; workload thawed");
+                                                }
+                                                Err(e) => {
+                                                    warn!(machine = %pre_capture_id, error = %e, "parent thaw failed; keeping frozen state");
+                                                }
+                                            }
                                             return;
                                         } else {
                                             // Confirmed we are a forked child -> NEVER thaw from watchdog!
@@ -275,20 +288,30 @@ impl Guest for CordonGuestService {
                         }
                         match req.send().await {
                             Ok(resp) if resp.status().is_success() => {
-                                let should_thaw = {
-                                    let mut st = state_arc.lock().unwrap();
-                                    if st.hook_generation != my_gen {
-                                        false
-                                    } else {
-                                        st.hygiene_runs += 1;
-                                        st.frozen = false;
-                                        true
-                                    }
+                                let same_gen = {
+                                    let st = state_arc.lock().unwrap();
+                                    st.hook_generation == my_gen
                                 };
-                                if should_thaw {
-                                    linux_ops::thaw_workloads(&freeze_mode);
+                                if !same_gen {
+                                    let _ = done_tx.send(false);
+                                    return;
                                 }
-                                let _ = done_tx.send(should_thaw);
+                                match linux_ops::thaw_workloads(&freeze_mode) {
+                                    Ok(()) => {
+                                        let mut st = state_arc.lock().unwrap();
+                                        if st.hook_generation == my_gen {
+                                            st.hygiene_runs += 1;
+                                            st.frozen = false;
+                                            let _ = done_tx.send(true);
+                                        } else {
+                                            let _ = done_tx.send(false);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        warn!(error = %e, "post-fork workload thaw failed; keeping frozen=true");
+                                        let _ = done_tx.send(false);
+                                    }
+                                }
                                 return;
                             }
                             Ok(resp) if resp.status().as_u16() == 403 => {
@@ -298,16 +321,18 @@ impl Guest for CordonGuestService {
                                 return;
                             }
                             _ => {
-                                tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms)).await;
+                                tokio::time::sleep(Duration::from_millis(cfg.poll_interval_ms))
+                                    .await;
                             }
                         }
                     }
                 });
 
-                let done = match tokio::time::timeout(Duration::from_millis(budget_ms), done_rx).await {
-                    Ok(Ok(ok)) => ok,
-                    _ => false,
-                };
+                let done =
+                    match tokio::time::timeout(Duration::from_millis(budget_ms), done_rx).await {
+                        Ok(Ok(ok)) => ok,
+                        _ => false,
+                    };
                 Ok(Response::new(HookAnswer { done }))
             }
         }
@@ -377,7 +402,9 @@ mod tests {
             use hyper_util::rt::TokioIo;
 
             loop {
-                let Ok((stream, _)) = listener.accept().await else { break };
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
                 let ah = Arc::clone(&ah);
                 let wrp = Arc::clone(&wrp);
                 tokio::spawn(async move {
@@ -492,7 +519,10 @@ mod tests {
         .unwrap();
         assert!(svc.is_frozen());
         tokio::time::sleep(Duration::from_millis(120)).await;
-        assert!(!svc.is_frozen(), "parent watchdog must thaw when whoami matches parent");
+        assert!(
+            !svc.is_frozen(),
+            "parent watchdog must thaw when whoami matches parent"
+        );
 
         srv.abort();
     }
