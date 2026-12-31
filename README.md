@@ -164,35 +164,51 @@ FENCE BENCHMARK PASS: total_requests=1000 accepted_entries=502 parent_ok=1 paren
 
 ## Reproduce Live on Virtax `0.1.28`
 
-**Prerequisites:** Linux host (`x86_64` or `aarch64`) with `/dev/kvm`, kernel `≥ 6.17`, and `≥ 64 GiB` disk. All scripts auto-detect your private ENI IP and CPU architecture — **0 hardcoded IPs**.
+> **Compatibility:** Tested live on **Virtax `0.1.28`** (protos vendored from `boxd-sh/virtax` in [`proto/`](proto/)). All scripts honor `VIRTAX_API` and `VIRTAX_API_KEY` and contain **0 hardcoded IPs**.
 
-### Step 1 — Install toolchain & bring up single-node Virtax `0.1.28`
+### Option A — On an Existing Virtax Node (Judges)
+
+1. Build and push the static `musl` OCI images (`cordon-host`, `cordon-agent`, `cordon-workload`) to a registry reachable by your worker (`./scripts/push-images.sh <REGISTRY_HOST>`).
+2. Create a Virtax secret store and upstream secret:
+   ```bash
+   STORE_ID=$(vx secret store create --name cordon-secrets --json | jq -r .id)
+   printf '%s' "your-upstream-secret" | vx secret set "${STORE_ID}/ledger-secret"
+   ```
+3. Add the native `host_services` and `guest_services` stanzas to your `cluster.toml` and run `virtax-install up cluster.toml`:
+   ```toml
+   [[cluster.host_services]]
+   name = "cordon-host"
+   at = "169.254.169.250"
+   image = "<REGISTRY_HOST>/cordon-host:1"
+   command = ["/cordon-host"]
+   config = { on_fork = "standby", require_attest = true, upstream_timeout_ms = 2000, promote_drain_ms = 100, max_body_bytes = 10485760, admin_bind = "127.0.0.1:9400", routes = { ledger = { upstream = "http://<UPSTREAM_ADDR>", fenced = true, secret_header = "Authorization", secret_env = "LEDGER_SECRET", secret_prefix = "Bearer " } } }
+   variables = { RUST_LOG = "info", LEDGER_SECRET = { store = "<STORE_ID>", name = "ledger-secret" } }
+
+   [[cluster.guest_services]]
+   name = "cordon-agent"
+   image = "<REGISTRY_HOST>/cordon-agent:1"
+   command = ["/cordon-agent"]
+   hooks = ["before-capture", "after-start-from-point", "after-wake"]
+   ```
+4. Launch any workload VM with `--egress eth0=none --service cordon-agent --label cordon.workload=<name>` and send requests to `http://169.254.169.250/proxy/ledger/...`.
+
+<details>
+<summary><strong>Option B — Full Single-Node Reproduction From Scratch (EC2 / Bare-Metal Linux KVM)</strong></summary>
+
+**Prerequisites:** Linux host (`x86_64` or `aarch64`) with `/dev/kvm`, kernel `≥ 6.17`, and `≥ 64 GiB` disk.
+
 ```bash
-./scripts/setup-a1-metal.sh
-./scripts/install-virtax-one.sh
+# One-command bootstrap: preflight -> toolchain -> Virtax 0.1.28 -> build/push -> deploy -> smoke check
+./scripts/bootstrap-live.sh   # or: make bootstrap-live
+
+# Run the live Attack -> Defense verification suite (AC1-AC8 + 1,000-req cross-VM race)
+make verify-live
+
+# Or run the <=2:45 end-to-end live demo
+make demo
 ```
 
-### Step 2 — Build static `musl` binaries & push OCI images to local `crane` registry
-```bash
-PRIVATE_IP=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')
-./scripts/push-images.sh "${PRIVATE_IP}:5000"
-```
-
-### Step 3 — Deploy `upstream-ledger` VM, Virtax secrets, `cordon-host`, and `cordon-agent`
-```bash
-./scripts/deploy-cordon-live.sh
-```
-
-### Step 4 — Run the live Attack → Defense verification suite
-```bash
-./scripts/burst1-run.sh        # AC1: Live ECDSA key theft vs Cordon defense
-./scripts/burst1-part2.sh      # AC2, AC3, AC6: PRNG matrix, cgroup2 hygiene, egress boundary
-./scripts/burst2-bench.sh      # AC5 + latency p50/p99, SIGKILL crash safety, revocation
-./scripts/verify-ac7-ac8.sh    # AC7, AC8: Guest RAM/environ 0-hit scan & zombie-socket recovery
-./scripts/live-1000-fence.sh   # AC3, AC4: Live Hosted/Call spoof tests + 1,000-req cross-VM race
-```
-
-> **Quick 2-minute end-to-end live demo:** once Steps 1–3 are complete, run `./scripts/live-video-demo.sh` to watch the full exploit → defense → crash-safe fencing → RAM scan sequence live.
+</details>
 
 <br />
 
@@ -200,7 +216,9 @@ PRIVATE_IP=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") pr
 
 ## What Was Built During the Hackathon
 
-**100% of Cordon was written from scratch during the Virtax Holiday Hackathon (Dec 30, 2026 – Jan 2, 2027):**
+**100% of Cordon was written from scratch during the Virtax Holiday Hackathon (Dec 30, 2026 – Jan 2, 2027).**
+
+The **core runtime is just two native Rust binaries** (`cordon-host` + `cordon-agent`) plus an operator CLI (`cordon-ctl`); everything in `cordon-bench/`, `workloads/`, and `scripts/` is the **independent proof & attack harness** used to verify every claim live.
 
 <br />
 

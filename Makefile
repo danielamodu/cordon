@@ -1,4 +1,4 @@
-.PHONY: verify-local test clippy fence-local demo verify-live
+.PHONY: verify-local test clippy fence-local bootstrap-live demo verify-live
 
 ## Run full $0 local verification (tests + clippy + 1,000-req concurrent fencing harness)
 verify-local: test clippy fence-local
@@ -11,6 +11,10 @@ clippy:
 
 fence-local:
 	cargo run -p cordon-bench -- fence --local --requests 1000
+
+## One-command live bootstrap on a fresh Linux KVM host (preflight -> Virtax 0.1.28 -> build/push -> deploy -> smoke check)
+bootstrap-live:
+	bash ./scripts/bootstrap-live.sh
 
 ## Run the <=3-minute live demo on a configured Virtax 0.1.28 node
 demo:
