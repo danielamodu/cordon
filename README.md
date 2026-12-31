@@ -44,7 +44,7 @@ Virtax's own [`build/fork` docs](https://docs.virtax.dev/build/fork#watch-out-fo
 - **Cloned secrets in RAM & Points** → API tokens stored in guest memory are duplicated into every snapshot and descendant VM.
 - **Duplicate `/etc/machine-id` & zombie keep-alive sockets** → Clones stall for seconds on dead pre-fork TCP sockets and collide on host identity.
 
-**Cordon fixes all four using Virtax's native `host_service`, `guest_service`, `WhoIs`, `Hosted/Call`, and eBPF `--egress` primitives — with zero changes to Virtax core.**
+**Cordon addresses all four using Virtax's native `host_service`, `guest_service`, `WhoIs`, `Hosted/Call`, and eBPF `--egress` primitives — with zero changes to Virtax core** (see [Honest Scope & Limitations](#honest-scope--limitations) for exact boundaries).
 
 <br />
 
@@ -89,9 +89,9 @@ Every number below was measured live on **Virtax `0.1.28`** (`m7i-flex.large`, L
   │                                                                                              │
   │  1. Unspoofable Identity  -> Live gRPC Hosted/WhoIs(peer_ip) per request (0 IP caching)      │
   │  2. Verified Attestation  -> Host calls back via Hosted/Call -> /cordon.guest.Status/Inspect │
-  │  3. Linearizable Fencing  -> QUARANTINED (423) -> STANDBY (409) -> ACTIVE -> FENCED/REVOKED  │
+  │  3. Epoch-Aware Fencing   -> QUARANTINED (423) -> STANDBY (409) -> ACTIVE -> FENCED/REVOKED  │
   │  4. Durable + Fast Path   -> SQLite WAL ($VIRTAX_DATA) + 0-fsync AuthSnapshot + RwLock drain │
-  │  5. Zero-RAM Secrets      -> Strips guest auth/X-Cordon-*, injects host secret over TLS      │
+  │  5. Host-Injected Secrets -> Strips guest auth/X-Cordon-*, injects host secret over TLS      │
   └──────────────────────────────────────────────┬───────────────────────────────────────────────┘
                                                  │ Real Upstream HTTP / TLS
                                                  ▼
@@ -111,12 +111,12 @@ Every number below was measured live on **Virtax `0.1.28`** (`m7i-flex.large`, L
    - `cordon-agent` self-mounts `cgroup2`, polls `cgroup.events` for `frozen 1` on `BEFORE_CAPTURE`, and starts a `300 ms`-delayed watchdog that thaws **only** when `GET /v1/whoami` returns `200 OK` matching `pre_capture_machine_id`.
    - Cloned watchdogs in child VMs see the new `machine_id` and exit without thawing; only the generation-guarded `AFTER_START_FROM_POINT` pipeline thaws the child after `/etc/machine-id` regeneration + verified `/v1/attest`.
 
-3. **Linearizable Fencing & Bounded In-Flight Drain**
+3. **Proxy-Boundary & Epoch-Aware Fencing**
    - Forked children attest into `STANDBY` (`409 standby-not-promoted`) rather than silently becoming dual writers.
-   - `promote()`, `AutoPromote`, and `revoke_point()` acquire a per-workload `tokio::sync::RwLock` and trigger per-`(workload, epoch)` `CancellationToken`s (covering both upstream headers and response body streaming) before committing `Epoch + 1` to SQLite WAL (`synchronous=FULL`).
+   - `promote()`, `AutoPromote`, and `revoke_point()` acquire a per-workload `tokio::sync::RwLock`, trigger per-`(workload, epoch)` `CancellationToken`s (covering both upstream headers and response body streaming), commit `Epoch + 1` to SQLite WAL (`synchronous=FULL`), and push the new epoch to configured `fence_url` endpoints (failing closed via a durable pending-fence outbox if downstream fencing is incomplete).
    - Steady-state `/proxy/*` reads an immutable in-memory `AuthSnapshot` (**0 disk `fsync`s**).
 
-4. **Multi-Generation Revocation & Zero-RAM Secrets**
+4. **Multi-Generation Revocation & Host-Injected Secrets**
    - Multi-generation `point_lineage` is recorded explicitly at capture time (`cordon-ctl lineage <pnt> <source_machine>` / `POST /admin/lineage`) — never guessed from whichever machine happens to be active later — so `cordon-ctl revoke --point <pnt>` recursively revokes children, grandchildren, and any future late forks (`403`) without misattributing historical points.
    - Guests run with `--egress eth0=none` and never receive upstream credentials; `cordon-host` injects secrets from Virtax's secret store, fails closed if misconfigured, and strips `Authorization` / `Set-Cookie` / `X-Cordon-*` headers on responses.
 
@@ -214,11 +214,12 @@ PRIVATE_IP=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") pr
 
 ## Honest Scope & Limitations
 
+- **Node.js & non-OpenSSL PRNG coverage:** `libcordon_reseed.so` (`LD_PRELOAD`) covers dynamically linked OpenSSL 3 `RAND_bytes*` calls through `libcrypto.so.3` (verified on Alpine Node.js `v20.15.1`: `0/15` collisions across 5 forks × 3 draws for `crypto.randomBytes()` and `crypto.randomUUID()`). It does **not** reseed V8 `Math.random()` (which remained `1/5` unique in the same live run), and it does **not** automatically remediate Python `random`, Go `math/rand`, or statically linked Rust `ChaCha12`. Those require application-specific handling (e.g. a `SIGHUP` reseed handler as in `ecdsa-signer`), a replacement kernel randomness source (`os.urandom()` / `getrandom(2)`), or process recycling.
+- **Host secret-scan scope:** Secret isolation was verified across guest `/proc/<pid>/environ` and `/proc/<pid>/mem` (baseline: `1` hit vs. Cordon: `0` hits) and a complete `30,064,771,072`-byte binary scan of host `/var/lib/virtax/pool.img` (positive control baseline Point `pnt_79d55e8682d7bc660fd0`: `260` hits; Cordon-protected Point `pnt_a1a823b1f0b4c2575266` after a live `HTTP 200` proxy write: `0` hits). Host control-plane storage (`/var/lib/virtax/control`, `sentinel-cordon.txt`) intentionally holds the secret so `cordon-host` can inject it on egress and is distinct from guest isolation. This does not claim universal secret absence if an application obtains credentials out-of-band.
+- **Downstream fencing boundary:** Epoch-aware upstreams implementing `fence_url` and monotonic `X-Cordon-Epoch` validation (like `upstream-ledger`) receive active epoch pushes on promotion and revocation, rejecting even writes already received and paused before commit (`409 monotonic-epoch-violation`). Arbitrary third-party upstreams receive **proxy-boundary fencing only**: Cordon stops forwarding stale requests after promotion and aborts in-flight proxy I/O, but cannot cancel a write already received by an uncooperative upstream.
+- **Stock Virtax kernel `SOCK_DESTROY`:** Virtax's stock guest kernel omits `CONFIG_INET_DIAG_DESTROY` (`ss -K` returns `EINVAL`). AC8 stale keep-alive socket recovery (`3,006.18 ms` → `1.67 ms`) therefore requires cooperative `SIGHUP` pool reset on `HOOK_AFTER_START_FROM_POINT`.
 - **Single-worker authority:** `cordon-host` persists fencing state in local `$VIRTAX_DATA` SQLite WAL (designed for single-worker clusters). Multi-worker deployment requires replicating `workloads` / `revoked_points` via Raft or a shared store.
-- **HTTP/TLS proxy in v1:** Cordon proxies HTTP/1.1 with host-originated `rustls` TLS; wire-protocol database auth proxying (e.g. Postgres SCRAM-SHA-256) is intentionally out of scope for v1.
-- **Cooperative PRNG/pool reset & `LD_PRELOAD` scope:** Virtax's stock guest kernel omits `CONFIG_INET_DIAG_DESTROY` (`ss -K` returns `EINVAL`). For dynamically linked OpenSSL 3 runtimes (verified on Alpine Node.js `v20.15.1` linked against `libcrypto.so.3`), `LD_PRELOAD=/usr/local/lib/libcordon_reseed.so` eliminates `crypto.randomBytes()` / `crypto.randomUUID()` fork collisions with zero app changes. Non-OpenSSL userspace PRNGs (V8 `Math.random()`, Python `random`, Go `math/rand`, statically linked Rust `ChaCha12`) and stale connection pools still require cooperative `SIGHUP` handling or supervisor recycling.
-- **Downstream fencing boundary:** Cordon's `RwLock` + `CancellationToken` guarantees no stale request is forwarded *after* promotion and aborts in-flight proxy I/O. For epoch-aware upstreams (like `upstream-ledger`), configuring `fence_url` pushes the new epoch directly on `promote()` so even already-received paused upstream writes are rejected (`409 monotonic-epoch-violation`). Arbitrary third-party APIs that ignore `X-Cordon-Epoch` receive proxy-boundary fencing only.
-- **Secret non-possession scope:** Upstream credentials are never delivered to guest workloads and scan at `0` hits in guest `/proc/<pid>/{environ,mem}` and across a full `30,064,771,072`-byte binary scan of host `/var/lib/virtax/pool.img` (positive control: `260` hits; host control-plane secret stores `/var/lib/virtax/control` and `sentinel-cordon.txt` excluded), assuming the application does not receive credentials through another out-of-band channel.
+- **HTTP/TLS-only proxy in v1:** Cordon proxies HTTP/1.1 with host-originated `rustls` TLS; wire-protocol database auth proxying (e.g. Postgres SCRAM-SHA-256) is out of scope for v1.
 
 <br />
 

@@ -66,7 +66,7 @@ Every VM incarnation `(machine_id, workload_id, from_point)` moves strictly thro
 
 ---
 
-## 3. Guest Lifecycle & Zero-Race Freeze Protocol (`crates/cordon-agent/`)
+## 3. Guest Lifecycle & Freeze Protocol (`crates/cordon-agent/`)
 
 Virtax's `virtax.init.Guest` gRPC `Hook` enum defines `BEFORE_CAPTURE`, `AFTER_START_FROM_POINT`, and `AFTER_WAKE` (there is no `AFTER_CAPTURE` hook). Cordon bridges this cleanly:
 
@@ -88,9 +88,9 @@ Virtax's `virtax.init.Guest` gRPC `Hook` enum defines `BEFORE_CAPTURE`, `AFTER_S
 
 Virtax's kernel `virtax-reseed` kthread reseeds `/dev/urandom` on fork, but userspace CSPRNGs (`OpenSSL 3 DRBG` in Node.js, Rust `ChaCha12` `ThreadRng`, Python `random`) detect fork only via PID change — which never changes across a VM fork (`pid: 1` in both clones).
 
-Cordon addresses both layers:
-- **Unmodified OpenSSL 3 runtimes (Node.js, etc.):** `workloads/cordon-reseed/cordon_reseed.c` builds `/usr/local/lib/libcordon_reseed.so` (`LD_PRELOAD`), interposing `RAND_bytes`, `RAND_priv_bytes`, `RAND_bytes_ex`, and `RAND_priv_bytes_ex` to draw directly from Linux `getrandom(2)` — giving **0% fork collisions on unmodified Node.js `crypto.randomBytes()` and `crypto.randomUUID()`** without restarting the process.
-- **Language-level PRNGs & connection pools:** `cordon-agent` sends `SIGHUP` on `HOOK_AFTER_START_FROM_POINT` and bumps `/run/cordon/generation`, allowing Rust/Python signers and HTTP clients to reseed and drop zombie keep-alive sockets immediately.
+Cordon addresses both layers with explicit scope boundaries:
+- **Dynamically linked OpenSSL 3 runtimes (`libcrypto.so.3`):** `workloads/cordon-reseed/cordon_reseed.c` builds `/usr/local/lib/libcordon_reseed.so` (`LD_PRELOAD`), interposing `RAND_bytes`, `RAND_priv_bytes`, `RAND_bytes_ex`, and `RAND_priv_bytes_ex` to draw directly from Linux `getrandom(2)` — verified at **0/15 fork collisions on unmodified Alpine Node.js `v20.15.1` `crypto.randomBytes()` and `crypto.randomUUID()`**. It does **not** reseed V8 `Math.random()`.
+- **Non-OpenSSL userspace PRNGs & connection pools:** Python `random`, Go `math/rand`, statically linked Rust `ChaCha12`, and stale HTTP keep-alive pools are not remediated by `libcordon_reseed.so`; they require application-specific handling (such as `SIGHUP` reseed/pool-reset handlers on `HOOK_AFTER_START_FROM_POINT`), a kernel randomness source (`os.urandom()` / `getrandom(2)`), or process recycling.
 
 ---
 
