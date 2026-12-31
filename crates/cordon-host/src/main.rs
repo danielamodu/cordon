@@ -90,6 +90,15 @@ async fn main() -> Result<()> {
     }
 
     let app = HostApp::new(store, cfg, worker, audit, args.allow_test_peer_header)?;
+    match app.recover_pending_fences().await {
+        Ok(recovered) if !recovered.is_empty() => {
+            info!(?recovered, "recovered pending downstream fences on startup");
+        }
+        Ok(_) => {}
+        Err(fails) => {
+            tracing::warn!(?fails, "pending downstream fences remain incomplete on startup; affected workloads stay blocked (503)");
+        }
+    }
 
     let data_addr = SocketAddr::new(args.listen, args.port);
     let data_listener = TcpListener::bind(data_addr)

@@ -112,26 +112,163 @@ impl HostApp {
         map.remove(&(workload_id.to_owned(), epoch));
     }
 
-    async fn notify_downstream_fence(&self, workload_id: &str, new_epoch: u64) {
-        for route in self.config.routes.values() {
-            if !route.fenced {
-                continue;
-            }
-            let Some(fence_url) = &route.fence_url else {
-                continue;
-            };
+    fn has_downstream_fences(&self) -> bool {
+        self.config
+            .routes
+            .values()
+            .any(|r| r.fenced && r.fence_url.is_some())
+    }
+
+    /// Push monotonic `(workload_id, new_epoch)` to every configured fenced route's `fence_url`
+    /// in deterministic route-name order. Validates transport success, HTTP 2xx status, and
+    /// returned JSON `workload` / `highest_epoch` (when present). Never leaks secrets in errors.
+    async fn notify_downstream_fence(
+        &self,
+        workload_id: &str,
+        new_epoch: u64,
+    ) -> std::result::Result<(), Vec<String>> {
+        let mut targets: Vec<(&String, &crate::config::RouteConfig)> = self
+            .config
+            .routes
+            .iter()
+            .filter(|(_, r)| r.fenced && r.fence_url.is_some())
+            .collect();
+        targets.sort_by(|a, b| a.0.cmp(b.0));
+
+        let timeout = Duration::from_millis(self.config.upstream_timeout_ms);
+        let mut failures = Vec::new();
+
+        for (route_name, route) in targets {
+            let fence_url = route.fence_url.as_deref().unwrap();
             let mut req = self
                 .http_client
                 .post(fence_url)
+                .timeout(timeout)
                 .header("x-cordon-workload", workload_id)
                 .header("x-cordon-epoch", new_epoch.to_string());
-            if let (Some(hdr), Some(env_name)) = (&route.secret_header, &route.secret_env) {
-                if let Ok(secret) = std::env::var(env_name) {
-                    let prefix = route.secret_prefix.as_deref().unwrap_or("");
-                    req = req.header(hdr, format!("{prefix}{secret}"));
+            match (&route.secret_header, &route.secret_env) {
+                (Some(hdr), Some(env_name)) => match std::env::var(env_name) {
+                    Ok(secret) => {
+                        let prefix = route.secret_prefix.as_deref().unwrap_or("");
+                        req = req.header(hdr, format!("{prefix}{secret}"));
+                    }
+                    Err(_) => {
+                        failures.push(format!("{route_name}: missing host secret env {env_name}"));
+                        continue;
+                    }
+                },
+                (None, None) => {}
+                _ => {
+                    failures.push(format!("{route_name}: misconfigured secret header/env"));
+                    continue;
                 }
             }
-            let _ = req.send().await;
+
+            let resp = match tokio::time::timeout(timeout, req.send()).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    let kind = if e.is_timeout() {
+                        "timeout"
+                    } else if e.is_connect() {
+                        "connect-error"
+                    } else {
+                        "transport-error"
+                    };
+                    failures.push(format!("{route_name}: {kind}"));
+                    continue;
+                }
+                Err(_) => {
+                    failures.push(format!("{route_name}: timeout"));
+                    continue;
+                }
+            };
+
+            let status = resp.status();
+            if !status.is_success() {
+                failures.push(format!("{route_name}: HTTP {}", status.as_u16()));
+                continue;
+            }
+
+            let body = match tokio::time::timeout(timeout, resp.bytes()).await {
+                Ok(Ok(b)) => b,
+                Ok(Err(_)) => {
+                    failures.push(format!("{route_name}: response-body-read-error"));
+                    continue;
+                }
+                Err(_) => {
+                    failures.push(format!("{route_name}: response-body-timeout"));
+                    continue;
+                }
+            };
+
+            if !body.is_empty() {
+                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    if let Some(wl) = json.get("workload").and_then(|v| v.as_str()) {
+                        if wl != workload_id {
+                            failures.push(format!(
+                                "{route_name}: workload mismatch (expected '{workload_id}', got '{wl}')"
+                            ));
+                            continue;
+                        }
+                    }
+                    if let Some(eff) = json.get("highest_epoch").and_then(|v| v.as_u64()) {
+                        if eff < new_epoch {
+                            failures.push(format!(
+                                "{route_name}: effective epoch {eff} < required {new_epoch}"
+                            ));
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures)
+        }
+    }
+
+    /// Retry and clear all durable pending downstream fences (used on host startup recovery
+    /// and `POST /admin/fence-sync`). Holds each workload's write lock during recovery.
+    pub async fn recover_pending_fences(
+        &self,
+    ) -> std::result::Result<Vec<(String, u64)>, Vec<String>> {
+        let pending = self.store.pending_downstream_fences();
+        if pending.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut recovered = Vec::new();
+        let mut all_failures = Vec::new();
+        for (wl, req_ep) in pending {
+            let lock = self.workload_lock(&wl);
+            let _wg = lock.write().await;
+            if self.has_downstream_fences() {
+                match self.notify_downstream_fence(&wl, req_ep).await {
+                    Ok(()) => {
+                        if let Err(e) = self.store.clear_pending_downstream_fence(&wl, req_ep) {
+                            all_failures.push(format!("{wl}: store clear failed: {e}"));
+                        } else {
+                            recovered.push((wl, req_ep));
+                        }
+                    }
+                    Err(fails) => {
+                        for f in fails {
+                            all_failures.push(format!("{wl}@{req_ep}: {f}"));
+                        }
+                    }
+                }
+            } else if let Err(e) = self.store.clear_pending_downstream_fence(&wl, req_ep) {
+                all_failures.push(format!("{wl}: store clear failed: {e}"));
+            } else {
+                recovered.push((wl, req_ep));
+            }
+        }
+        if all_failures.is_empty() {
+            Ok(recovered)
+        } else {
+            Err(all_failures)
         }
     }
 
@@ -380,23 +517,55 @@ impl HostApp {
                 } else {
                     (None, None, 0)
                 };
-            match self
-                .store
-                .attest(&placed, &hygiene_json, self.config.on_fork)
-            {
+            let record_fence = self.has_downstream_fences();
+            match self.store.attest_with_fence_outbox(
+                &placed,
+                &hygiene_json,
+                self.config.on_fork,
+                record_fence,
+            ) {
                 Ok(inc) => {
+                    let mut downstream_err: Option<Vec<String>> = None;
                     if let Some(wl) = auto_promote_wl.as_deref() {
                         if auto_promote_old_ep > 0 && inc.epoch > auto_promote_old_ep {
                             self.cancel_epoch(wl, auto_promote_old_ep);
+                            if record_fence {
+                                // Keep `auto_promote_guard` HELD until downstream fencing resolves!
+                                match self
+                                    .notify_downstream_fence(&inc.workload_id, inc.epoch)
+                                    .await
+                                {
+                                    Ok(()) => {
+                                        if let Err(e) = self.store.clear_pending_downstream_fence(
+                                            &inc.workload_id,
+                                            inc.epoch,
+                                        ) {
+                                            downstream_err =
+                                                Some(vec![format!("clear outbox failed: {e}")]);
+                                        }
+                                    }
+                                    Err(fails) => {
+                                        downstream_err = Some(fails);
+                                    }
+                                }
+                            }
                         }
                     }
                     drop(auto_promote_guard);
-                    if auto_promote_wl.is_some() && inc.epoch > auto_promote_old_ep {
-                        self.notify_downstream_fence(&inc.workload_id, inc.epoch)
-                            .await;
-                    }
                     if inc.epoch > 0 {
                         self.prune_epoch_tokens(&inc.workload_id, inc.epoch);
+                    }
+                    if let Some(fails) = downstream_err {
+                        return error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "downstream-fence-failed",
+                            &format!(
+                                "attestation committed epoch {} but downstream fencing failed (workload blocked until fence-sync): {}",
+                                inc.epoch,
+                                fails.join("; ")
+                            ),
+                            true,
+                        );
                     }
                     if let Err(e) = self.audit.record(AuditEvent {
                         ts_ms: AuditEvent::now_ms(),
@@ -839,6 +1008,12 @@ impl HostApp {
                 format!("incarnation holds stale epoch {held_epoch}; active epoch is {active_epoch}"),
                 "DENIED_STALE_EPOCH",
             ),
+            AuthDecision::DownstreamFencePending { required_epoch, .. } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "downstream-fence-pending",
+                format!("downstream fencing for epoch {required_epoch} is incomplete; writes are blocked until fence recovery completes"),
+                "DENIED_DOWNSTREAM_FENCE_PENDING",
+            ),
         };
 
         if let Err(e) = self.audit.record(AuditEvent {
@@ -903,6 +1078,26 @@ impl HostApp {
             return json_response(StatusCode::OK, &stats, false);
         }
 
+        if method == Method::POST && path == "/admin/fence-sync" {
+            match self.recover_pending_fences().await {
+                Ok(recovered) => {
+                    return json_response(
+                        StatusCode::OK,
+                        &serde_json::json!({"ok": true, "recovered": recovered}),
+                        false,
+                    );
+                }
+                Err(fails) => {
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "downstream-fence-failed",
+                        &fails.join("; "),
+                        false,
+                    );
+                }
+            }
+        }
+
         if method == Method::POST && path == "/admin/promote" {
             #[derive(Deserialize)]
             struct PromoteReq {
@@ -955,6 +1150,36 @@ impl HostApp {
                     );
                 }
                 crate::store::IncarnationState::Active => {
+                    // If a prior promotion committed in SQLite but downstream fencing failed,
+                    // retrying /admin/promote completes the pending downstream fence under the write lock!
+                    if let Some(&req_ep) = snap.pending_downstream_fences.get(&inc.workload_id) {
+                        let lock = self.workload_lock(&inc.workload_id);
+                        let _wg = lock.write().await;
+                        if let Err(fails) =
+                            self.notify_downstream_fence(&inc.workload_id, req_ep).await
+                        {
+                            return error_response(
+                                StatusCode::BAD_GATEWAY,
+                                "downstream-fence-failed",
+                                &format!(
+                                    "downstream fence retry for epoch {req_ep} failed: {}",
+                                    fails.join("; ")
+                                ),
+                                false,
+                            );
+                        }
+                        if let Err(e) = self
+                            .store
+                            .clear_pending_downstream_fence(&inc.workload_id, req_ep)
+                        {
+                            return error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "fence-clear-error",
+                                &e.to_string(),
+                                false,
+                            );
+                        }
+                    }
                     let res = crate::store::PromoteResult {
                         workload_id: inc.workload_id,
                         machine_id: inc.machine_id,
@@ -987,14 +1212,44 @@ impl HostApp {
             let _write_guard = lock.write().await;
             cancel_handle.abort();
 
-            match self.store.promote(&parsed.machine_id) {
+            let record_fence = self.has_downstream_fences();
+            match self
+                .store
+                .promote_with_fence_outbox(&parsed.machine_id, record_fence)
+            {
                 Ok(res) => {
                     if old_epoch > 0 {
                         self.cancel_epoch(&inc.workload_id, old_epoch);
                     }
                     self.prune_epoch_tokens(&res.workload_id, res.new_epoch);
-                    self.notify_downstream_fence(&res.workload_id, res.new_epoch)
-                        .await;
+                    if record_fence {
+                        if let Err(fails) = self
+                            .notify_downstream_fence(&res.workload_id, res.new_epoch)
+                            .await
+                        {
+                            return error_response(
+                                StatusCode::BAD_GATEWAY,
+                                "downstream-fence-failed",
+                                &format!(
+                                    "promotion committed epoch {} but downstream fencing failed (workload blocked until retry/fence-sync): {}",
+                                    res.new_epoch,
+                                    fails.join("; ")
+                                ),
+                                false,
+                            );
+                        }
+                        if let Err(e) = self
+                            .store
+                            .clear_pending_downstream_fence(&res.workload_id, res.new_epoch)
+                        {
+                            return error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "fence-clear-error",
+                                &e.to_string(),
+                                false,
+                            );
+                        }
+                    }
                     if let Err(e) = self.audit.record(AuditEvent {
                         ts_ms: AuditEvent::now_ms(),
                         req_id: uuid::Uuid::new_v4().to_string(),
@@ -1090,8 +1345,50 @@ impl HostApp {
                     }
                     let lock = self.workload_lock(&inc.workload_id);
                     let _wg = lock.write().await;
-                    match self.store.revoke_machine(&mid) {
+                    let record_fence = self.has_downstream_fences();
+                    match self
+                        .store
+                        .revoke_machine_with_fence_outbox(&mid, record_fence)
+                    {
                         Ok(res) => {
+                            if record_fence {
+                                let mut to_fence = res.fenced_workloads.clone();
+                                if to_fence.is_empty() {
+                                    if let Some(&pending_ep) = self
+                                        .store
+                                        .snapshot()
+                                        .pending_downstream_fences
+                                        .get(&inc.workload_id)
+                                    {
+                                        to_fence.push((inc.workload_id.clone(), pending_ep));
+                                    }
+                                }
+                                for (wl, fence_ep) in to_fence {
+                                    if let Err(fails) =
+                                        self.notify_downstream_fence(&wl, fence_ep).await
+                                    {
+                                        return error_response(
+                                            StatusCode::BAD_GATEWAY,
+                                            "downstream-fence-failed",
+                                            &format!(
+                                                "revocation committed epoch {fence_ep} for {wl} but downstream fencing failed: {}",
+                                                fails.join("; ")
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                    if let Err(e) =
+                                        self.store.clear_pending_downstream_fence(&wl, fence_ep)
+                                    {
+                                        return error_response(
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            "fence-clear-error",
+                                            &e.to_string(),
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
                             if let Err(e) = self.audit.flush().await {
                                 tracing::warn!(error = %e, "failed to flush revoke-machine audit log");
                             }
@@ -1171,8 +1468,44 @@ impl HostApp {
                     }
                 };
 
-                match self.store.revoke_point(&pid) {
+                let record_fence = self.has_downstream_fences();
+                match self
+                    .store
+                    .revoke_point_with_fence_outbox(&pid, record_fence)
+                {
                     Ok(res) => {
+                        if record_fence {
+                            let mut all_fails = Vec::new();
+                            for (wl, fence_ep) in &res.fenced_workloads {
+                                match self.notify_downstream_fence(wl, *fence_ep).await {
+                                    Ok(()) => {
+                                        if let Err(e) =
+                                            self.store.clear_pending_downstream_fence(wl, *fence_ep)
+                                        {
+                                            all_fails
+                                                .push(format!("{wl}: store clear failed: {e}"));
+                                        }
+                                    }
+                                    Err(fails) => {
+                                        for f in fails {
+                                            all_fails.push(format!("{wl}@{fence_ep}: {f}"));
+                                        }
+                                    }
+                                }
+                            }
+                            if !all_fails.is_empty() {
+                                drop(guards);
+                                return error_response(
+                                    StatusCode::BAD_GATEWAY,
+                                    "downstream-fence-failed",
+                                    &format!(
+                                        "point revocation committed but downstream fencing failed: {}",
+                                        all_fails.join("; ")
+                                    ),
+                                    false,
+                                );
+                            }
+                        }
                         drop(guards);
                         if let Err(e) = self.audit.flush().await {
                             tracing::warn!(error = %e, "failed to flush revoke-point audit log");

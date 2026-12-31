@@ -70,6 +70,11 @@ pub struct AuthSnapshot {
     pub workloads: HashMap<String, Workload>,
     pub incarnations: HashMap<String, Incarnation>,
     pub revoked_points: HashSet<String>,
+    /// Durable outbox of `(workload_id -> required_epoch)` transitions whose downstream
+    /// `fence_url` acknowledgement is still incomplete. While present, all fenced writes
+    /// for `workload_id` are blocked with `503 downstream-fence-pending` — even across crashes.
+    #[serde(default)]
+    pub pending_downstream_fences: HashMap<String, u64>,
 }
 
 #[derive(Debug, Error)]
@@ -101,6 +106,10 @@ pub enum AuthDecision {
         held_epoch: u64,
         active_epoch: u64,
     },
+    DownstreamFencePending {
+        workload_id: String,
+        required_epoch: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +124,10 @@ pub struct PromoteResult {
 pub struct RevokeResult {
     pub revoked_machines: Vec<String>,
     pub revoked_points: Vec<String>,
+    /// `(workload_id, fence_epoch)` pairs whose active writer was revoked and whose monotonic
+    /// downstream fencing epoch was advanced.
+    #[serde(default)]
+    pub fenced_workloads: Vec<(String, u64)>,
 }
 
 /// Crash-safe durable SQLite WAL store + immutable in-memory `AuthSnapshot` for 0-fsync hot-path reads.
@@ -188,6 +201,12 @@ impl Store {
                 point_id TEXT PRIMARY KEY,
                 source_machine_id TEXT NOT NULL,
                 recorded_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_downstream_fences (
+                workload_id TEXT PRIMARY KEY,
+                required_epoch INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
             );
             ",
         )
@@ -295,6 +314,16 @@ impl Store {
         hygiene_json: &str,
         on_fork: OnForkPolicy,
     ) -> std::result::Result<Incarnation, StoreError> {
+        self.attest_with_fence_outbox(placed, hygiene_json, on_fork, false)
+    }
+
+    pub fn attest_with_fence_outbox(
+        &self,
+        placed: &Placed,
+        hygiene_json: &str,
+        on_fork: OnForkPolicy,
+        record_pending_fence: bool,
+    ) -> std::result::Result<Incarnation, StoreError> {
         let _ = self.register_or_get(placed, true)?;
 
         let mut conn = self.conn.lock().unwrap();
@@ -371,6 +400,9 @@ impl Store {
                 ],
             )
             .map_err(anyhow::Error::from)?;
+            if record_pending_fence && workload.active_epoch > 0 {
+                upsert_pending_fence_tx(&tx, &inc.workload_id, new_epoch, ts)?;
+            }
         } else {
             tx.execute(
                 "UPDATE incarnations SET state = ?1, attested_at = ?2, hygiene_json = ?3 WHERE machine_id = ?4",
@@ -388,6 +420,14 @@ impl Store {
     /// Atomically promote a `STANDBY` (or already `ACTIVE`) incarnation to the next monotonic epoch,
     /// permanently fencing the previous active incarnation.
     pub fn promote(&self, machine_id: &str) -> std::result::Result<PromoteResult, StoreError> {
+        self.promote_with_fence_outbox(machine_id, false)
+    }
+
+    pub fn promote_with_fence_outbox(
+        &self,
+        machine_id: &str,
+        record_pending_fence: bool,
+    ) -> std::result::Result<PromoteResult, StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -444,6 +484,10 @@ impl Store {
         )
         .map_err(anyhow::Error::from)?;
 
+        if record_pending_fence {
+            upsert_pending_fence_tx(&tx, &inc.workload_id, new_epoch, now_ms())?;
+        }
+
         tx.commit().map_err(anyhow::Error::from)?;
         self.publish_snapshot(&conn)?;
 
@@ -460,6 +504,17 @@ impl Store {
         &self,
         machine_id: &str,
     ) -> std::result::Result<RevokeResult, StoreError> {
+        self.revoke_machine_with_fence_outbox(machine_id, false)
+    }
+
+    /// Permanently revoke a specific machine incarnation. If the machine was the workload's
+    /// active writer, atomically advances the workload's monotonic fencing epoch and records
+    /// a durable pending downstream fence entry (when `record_pending_fence` is true).
+    pub fn revoke_machine_with_fence_outbox(
+        &self,
+        machine_id: &str,
+        record_pending_fence: bool,
+    ) -> std::result::Result<RevokeResult, StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -468,6 +523,11 @@ impl Store {
         let inc = get_incarnation_tx(&tx, machine_id)?
             .ok_or_else(|| StoreError::NotFound(machine_id.to_owned()))?;
         let ts = now_ms();
+        let workload = get_workload_tx(&tx, &inc.workload_id)?;
+        let was_active = workload
+            .as_ref()
+            .and_then(|w| w.active_machine_id.as_deref())
+            == Some(inc.machine_id.as_str());
 
         tx.execute(
             "UPDATE incarnations SET state = ?1, revoked_at = COALESCE(revoked_at, ?2) WHERE machine_id = ?3",
@@ -475,11 +535,19 @@ impl Store {
         )
         .map_err(anyhow::Error::from)?;
 
-        tx.execute(
-            "UPDATE workloads SET active_machine_id = NULL WHERE workload_id = ?1 AND active_machine_id = ?2",
-            params![inc.workload_id, inc.machine_id],
-        )
-        .map_err(anyhow::Error::from)?;
+        let mut fenced_workloads = Vec::new();
+        if was_active {
+            let fence_epoch = workload.map(|w| w.active_epoch + 1).unwrap_or(1);
+            tx.execute(
+                "UPDATE workloads SET active_epoch = ?1, active_machine_id = NULL WHERE workload_id = ?2 AND active_machine_id = ?3",
+                params![fence_epoch as i64, inc.workload_id, inc.machine_id],
+            )
+            .map_err(anyhow::Error::from)?;
+            if record_pending_fence {
+                upsert_pending_fence_tx(&tx, &inc.workload_id, fence_epoch, ts)?;
+            }
+            fenced_workloads.push((inc.workload_id.clone(), fence_epoch));
+        }
 
         tx.commit().map_err(anyhow::Error::from)?;
         self.publish_snapshot(&conn)?;
@@ -487,6 +555,7 @@ impl Store {
         Ok(RevokeResult {
             revoked_machines: vec![inc.machine_id],
             revoked_points: vec![],
+            fenced_workloads,
         })
     }
 
@@ -542,6 +611,17 @@ impl Store {
 
     /// Permanently revoke a Point and all existing (multi-generation) + future descendants forked from it.
     pub fn revoke_point(&self, point_id: &str) -> std::result::Result<RevokeResult, StoreError> {
+        self.revoke_point_with_fence_outbox(point_id, false)
+    }
+
+    /// Permanently revoke a Point and its descendants; for every workload whose active writer is
+    /// revoked, atomically advances that workload's monotonic fencing epoch and records a durable
+    /// pending downstream fence entry (when `record_pending_fence` is true).
+    pub fn revoke_point_with_fence_outbox(
+        &self,
+        point_id: &str,
+        record_pending_fence: bool,
+    ) -> std::result::Result<RevokeResult, StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -596,26 +676,72 @@ impl Store {
 
         let mut revoked_machines: Vec<String> = machines_to_revoke.into_iter().collect();
         revoked_machines.sort();
+        let mut fenced_map: HashMap<String, u64> = HashMap::new();
         for m in &revoked_machines {
+            let inc_opt = get_incarnation_tx(&tx, m)?;
             tx.execute(
                 "UPDATE incarnations SET state = ?1, revoked_at = COALESCE(revoked_at, ?2) WHERE machine_id = ?3",
                 params![IncarnationState::Revoked.as_str(), ts, m],
             )
             .map_err(anyhow::Error::from)?;
-            tx.execute(
-                "UPDATE workloads SET active_machine_id = NULL WHERE active_machine_id = ?1",
-                params![m],
-            )
-            .map_err(anyhow::Error::from)?;
+            if let Some(inc) = inc_opt {
+                if let Some(wl) = get_workload_tx(&tx, &inc.workload_id)? {
+                    if wl.active_machine_id.as_deref() == Some(m.as_str()) {
+                        let fence_epoch = wl.active_epoch + 1;
+                        tx.execute(
+                            "UPDATE workloads SET active_epoch = ?1, active_machine_id = NULL WHERE workload_id = ?2 AND active_machine_id = ?3",
+                            params![fence_epoch as i64, inc.workload_id, m],
+                        )
+                        .map_err(anyhow::Error::from)?;
+                        if record_pending_fence {
+                            upsert_pending_fence_tx(&tx, &inc.workload_id, fence_epoch, ts)?;
+                        }
+                        fenced_map.insert(inc.workload_id, fence_epoch);
+                    }
+                }
+            }
         }
 
         tx.commit().map_err(anyhow::Error::from)?;
         self.publish_snapshot(&conn)?;
 
+        let mut fenced_workloads: Vec<(String, u64)> = fenced_map.into_iter().collect();
+        fenced_workloads.sort_by(|a, b| a.0.cmp(&b.0));
+
         Ok(RevokeResult {
             revoked_machines,
             revoked_points,
+            fenced_workloads,
         })
+    }
+
+    /// Clear a durable pending downstream fence entry ONLY if `required_epoch <= acked_epoch`.
+    pub fn clear_pending_downstream_fence(
+        &self,
+        workload_id: &str,
+        acked_epoch: u64,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM pending_downstream_fences WHERE workload_id = ?1 AND required_epoch <= ?2",
+            params![workload_id, acked_epoch as i64],
+        )?;
+        tx.commit()?;
+        self.publish_snapshot(&conn)?;
+        Ok(())
+    }
+
+    /// Return all incomplete durable downstream fences sorted deterministically by `workload_id`.
+    pub fn pending_downstream_fences(&self) -> Vec<(String, u64)> {
+        let snap = self.snapshot();
+        let mut out: Vec<(String, u64)> = snap
+            .pending_downstream_fences
+            .iter()
+            .map(|(w, &ep)| (w.clone(), ep))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// Hot-path authorization decision using immutable `AuthSnapshot` (0 disk I/O).
@@ -659,6 +785,16 @@ impl Store {
                 }
             }
             IncarnationState::Active => {
+                if fenced_route {
+                    if let Some(&required_epoch) =
+                        snap.pending_downstream_fences.get(&inc.workload_id)
+                    {
+                        return AuthDecision::DownstreamFencePending {
+                            workload_id: inc.workload_id.clone(),
+                            required_epoch,
+                        };
+                    }
+                }
                 let is_owner = snap
                     .workloads
                     .get(&inc.workload_id)
@@ -679,6 +815,23 @@ impl Store {
             }
         }
     }
+}
+
+fn upsert_pending_fence_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workload_id: &str,
+    required_epoch: u64,
+    ts: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO pending_downstream_fences (workload_id, required_epoch, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(workload_id) DO UPDATE SET
+           required_epoch = MAX(pending_downstream_fences.required_epoch, excluded.required_epoch),
+           updated_at = excluded.updated_at",
+        params![workload_id, required_epoch as i64, ts],
+    )?;
+    Ok(())
 }
 
 fn ensure_workload_tx(tx: &rusqlite::Transaction<'_>, workload_id: &str) -> Result<()> {
@@ -878,10 +1031,24 @@ fn load_snapshot(conn: &Connection) -> Result<AuthSnapshot> {
         }
     }
 
+    let mut pending_downstream_fences = HashMap::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT workload_id, required_epoch FROM pending_downstream_fences")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+        })?;
+        for r in rows {
+            let (wl, ep) = r?;
+            pending_downstream_fences.insert(wl, ep);
+        }
+    }
+
     Ok(AuthSnapshot {
         workloads,
         incarnations,
         revoked_points,
+        pending_downstream_fences,
     })
 }
 

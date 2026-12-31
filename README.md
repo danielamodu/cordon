@@ -23,7 +23,7 @@
   <p>
     <img src="https://img.shields.io/badge/rust-1.80%2B-orange?style=flat-square" alt="Rust" />
     <img src="https://img.shields.io/badge/virtax-0.1.28%20live%20verified-2ea043?style=flat-square" alt="Virtax 0.1.28" />
-    <img src="https://img.shields.io/badge/tests-30%2F30%20passing-2ea043?style=flat-square" alt="Tests Passing" />
+    <img src="https://img.shields.io/badge/tests-34%2F34%20passing-2ea043?style=flat-square" alt="Tests Passing" />
     <img src="https://img.shields.io/badge/stale%20writes-0%20%2F%201%2C000-0969da?style=flat-square" alt="0 Stale Writes" />
     <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License Apache-2.0" />
   </p>
@@ -132,7 +132,7 @@ No Virtax cluster, Linux host, or AWS account required — runs on **Linux, macO
 git clone https://github.com/danielamodu/cordon.git
 cd cordon
 
-# 1. Run all 30 unit + integration tests
+# 1. Run all 34 unit + integration tests
 #    (MockHosted WhoIs, Hosted/Call spoof rejection, P1/P2 isolation regressions,
 #     downstream /fence paused-write rejection, failure-safe cgroup freeze/thaw cleanup,
 #     bounded audit queue + saturation/shutdown, late point lineage, ECDSA recovery)
@@ -147,7 +147,7 @@ cargo run -p cordon-bench -- fence --local --requests 1000
 
 **Expected output:**
 ```text
-test result: ok. 30 passed; 0 failed (across all workspace crates)
+test result: ok. 34 passed; 0 failed (across all workspace crates)
 FENCE BENCHMARK PASS: total_requests=1000 accepted_entries=502 parent_ok=1 parent_fenced=499 child_standby=0 child_ok=500 crash_replay_status=409 late_fork_revoked_status=403 ledger_stale_rejections=0 stale_writes_accepted=0
 ```
 
