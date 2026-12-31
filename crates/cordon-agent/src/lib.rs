@@ -29,8 +29,11 @@ struct AgentState {
     last_machine_id_hash: String,
     /// Cancellation token for the parent-only post-capture watchdog.
     watchdog_cancel: Option<CancellationToken>,
-    /// Optional test peer header override (only for local Windows/loopback unit tests).
+    /// Optional test peer header override (only for local unit tests).
     test_peer_ip: Option<String>,
+    /// When true (unit tests only), use a virtual in-memory freeze/thaw state instead of
+    /// mutating the host OS's `/sys/fs/cgroup` or signaling host processes.
+    test_virtual_freeze: bool,
 }
 
 #[derive(Clone)]
@@ -49,7 +52,10 @@ impl Default for CordonGuestService {
 impl CordonGuestService {
     pub fn with_test_peer_ip(peer_ip: impl Into<String>) -> Self {
         let svc = Self::default();
-        svc.state.lock().unwrap().test_peer_ip = Some(peer_ip.into());
+        let mut st = svc.state.lock().unwrap();
+        st.test_peer_ip = Some(peer_ip.into());
+        st.test_virtual_freeze = true;
+        drop(st);
         svc
     }
 
@@ -113,7 +119,12 @@ impl Guest for CordonGuestService {
                         old.cancel();
                     }
                     if st.config.freeze_on_capture {
-                        match linux_ops::freeze_workloads() {
+                        let res = if st.test_virtual_freeze {
+                            Ok("virtual-test".to_owned())
+                        } else {
+                            linux_ops::freeze_workloads()
+                        };
+                        match res {
                             Ok(mode) => {
                                 st.frozen = true;
                                 st.freeze_mode = mode;
@@ -166,14 +177,19 @@ impl Guest for CordonGuestService {
                                         }
                                         if who.machine_id == pre_capture_id {
                                             // Confirmed we are the parent resuming after capture -> thaw!
-                                            let mode = {
+                                            let (mode, virtual_freeze) = {
                                                 let st = state_arc.lock().unwrap();
                                                 if cancel.is_cancelled() {
                                                     return;
                                                 }
-                                                st.freeze_mode.clone()
+                                                (st.freeze_mode.clone(), st.test_virtual_freeze)
                                             };
-                                            match linux_ops::thaw_workloads(&mode) {
+                                            let thaw_res = if virtual_freeze {
+                                                Ok(())
+                                            } else {
+                                                linux_ops::thaw_workloads(&mode)
+                                            };
+                                            match thaw_res {
                                                 Ok(()) => {
                                                     let mut st = state_arc.lock().unwrap();
                                                     if !cancel.is_cancelled() {
@@ -211,7 +227,7 @@ impl Guest for CordonGuestService {
 
             Hook::AfterStartFromPoint | Hook::AfterWake => {
                 // Cancel any cloned parent watchdog immediately and ensure workload stays frozen.
-                let (cfg, freeze_mode, test_peer, my_gen) = {
+                let (cfg, freeze_mode, test_peer, my_gen, virtual_freeze) = {
                     let mut st = self.state.lock().unwrap();
                     st.hook_generation += 1;
                     st.last_hook = moment_name.clone();
@@ -219,7 +235,12 @@ impl Guest for CordonGuestService {
                         old.cancel();
                     }
                     if !st.frozen && st.config.freeze_on_capture {
-                        match linux_ops::freeze_workloads() {
+                        let res = if st.test_virtual_freeze {
+                            Ok("virtual-test".to_owned())
+                        } else {
+                            linux_ops::freeze_workloads()
+                        };
+                        match res {
                             Ok(mode) => {
                                 st.freeze_mode = mode;
                                 st.frozen = true;
@@ -234,6 +255,7 @@ impl Guest for CordonGuestService {
                         st.freeze_mode.clone(),
                         st.test_peer_ip.clone(),
                         st.hook_generation,
+                        st.test_virtual_freeze,
                     )
                 };
 
@@ -255,8 +277,16 @@ impl Guest for CordonGuestService {
                         }
                     };
                     crate::hygiene::write_generation_marker(&new_id, my_gen);
-                    let sockets_destroyed = linux_ops::destroy_stale_tcp_sockets();
-                    let signaled_pids = linux_ops::signal_workloads(cfg.reseed_signal);
+                    let sockets_destroyed = if virtual_freeze {
+                        0
+                    } else {
+                        linux_ops::destroy_stale_tcp_sockets()
+                    };
+                    let signaled_pids = if virtual_freeze {
+                        vec![]
+                    } else {
+                        linux_ops::signal_workloads(cfg.reseed_signal)
+                    };
                     let hygiene_ms = t0.elapsed().as_millis() as u64;
 
                     let attest_payload = AttestRequest {
@@ -296,7 +326,12 @@ impl Guest for CordonGuestService {
                                     let _ = done_tx.send(false);
                                     return;
                                 }
-                                match linux_ops::thaw_workloads(&freeze_mode) {
+                                let thaw_res = if virtual_freeze {
+                                    Ok(())
+                                } else {
+                                    linux_ops::thaw_workloads(&freeze_mode)
+                                };
+                                match thaw_res {
                                     Ok(()) => {
                                         let mut st = state_arc.lock().unwrap();
                                         if st.hook_generation == my_gen {
