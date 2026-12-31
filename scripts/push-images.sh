@@ -37,6 +37,7 @@ WDIR=$(mktemp -d)
 cp "${BIN_DIR}/ecdsa-signer" "${WDIR}/ecdsa-signer"
 cp "${BIN_DIR}/upstream-ledger" "${WDIR}/upstream-ledger"
 cp -r workloads/prng-probes "${WDIR}/prng-probes"
+cp -r workloads/cordon-reseed "${WDIR}/cordon-reseed"
 cp deploy/Dockerfile.workload "${WDIR}/Dockerfile"
 sudo docker build -t "${REGISTRY}/cordon-workload:1" "${WDIR}"
 sudo docker push "${REGISTRY}/cordon-workload:1" || true

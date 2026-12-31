@@ -1,5 +1,10 @@
 FROM alpine:3.20
-RUN apk add --no-cache nodejs python3 ca-certificates iproute2 curl
+RUN apk add --no-cache nodejs python3 ca-certificates iproute2 curl openssl gcc musl-dev
+COPY cordon-reseed/cordon_reseed.c /tmp/cordon_reseed.c
+RUN mkdir -p /usr/local/lib \
+ && gcc -shared -fPIC -O2 -Wall -Wextra -Werror -o /usr/local/lib/libcordon_reseed.so /tmp/cordon_reseed.c \
+ && rm -f /tmp/cordon_reseed.c \
+ && apk del gcc musl-dev
 COPY ecdsa-signer /usr/local/bin/ecdsa-signer
 COPY upstream-ledger /usr/local/bin/upstream-ledger
 COPY prng-probes/probe.js /opt/cordon/probe.js
