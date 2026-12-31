@@ -226,6 +226,7 @@ impl Guest for CordonGuestService {
                             return;
                         }
                     };
+                    crate::hygiene::write_generation_marker(&new_id, my_gen);
                     let sockets_destroyed = linux_ops::destroy_stale_tcp_sockets();
                     let signaled_pids = linux_ops::signal_workloads(cfg.reseed_signal);
                     let hygiene_ms = t0.elapsed().as_millis() as u64;

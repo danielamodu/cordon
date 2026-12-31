@@ -69,6 +69,20 @@ pub fn regenerate_machine_id(path: &Path) -> Result<String> {
     Ok(hex_id)
 }
 
+/// Atomically publish the latest post-fork generation marker (machine-id hash + run count)
+/// to `/run/cordon/generation` (best-effort on non-Linux or read-only `/run`).
+pub fn write_generation_marker(machine_id_hash: &str, generation: u64) {
+    let dir = Path::new("/run/cordon");
+    if std::fs::create_dir_all(dir).is_ok() {
+        let tmp = dir.join("generation.tmp");
+        let dst = dir.join("generation");
+        let payload = format!("{generation}:{machine_id_hash}\n");
+        if std::fs::write(&tmp, payload.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HygieneReport {
     pub new_machine_id_hash: String,
